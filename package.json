@@ -1,0 +1,19 @@
+{
+  "name": "q7-brothers-backend",
+  "version": "1.0.0",
+  "description": "Q7 Brothers E-Commerce REST API, Real-Time SSE Hub, and SQLite Database Server",
+  "type": "module",
+  "main": "src/server-pg.js",
+  "scripts": {
+    "start": "node src/server-pg.js",
+    "start:sqlite": "node src/server.js",
+    "dev": "node --watch src/server-pg.js"
+  },
+  "engines": {
+    "node": ">=22.0.0"
+  },
+  "dependencies": {
+    "dotenv": "^18.0.10",
+    "pg": "^8.23.1"
+  }
+}

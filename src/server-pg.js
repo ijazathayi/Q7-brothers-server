@@ -1,0 +1,1070 @@
+import 'dotenv/config';
+import http from 'node:http';
+import fs from 'node:fs';
+import path from 'node:path';
+import crypto from 'node:crypto';
+import { fileURLToPath } from 'node:url';
+import { query, withTransaction, initPgDatabase, getAllSettings, serializeProduct, logAudit } from './db-pg.js';
+import { hashPassword, verifyPassword, generateToken, generateOrderNumber, parseAuthToken } from './auth.js';
+import { addEventClient, broadcastEvent, getConnectedClientCount } from './events.js';
+import {
+  slugify,
+  isValidEmail,
+  toNumber,
+  toPositiveInt,
+  sanitizeString,
+  sanitizeImageUrl,
+  ALLOWED_ORDER_STATUSES
+} from './validators.js';
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+const UPLOADS_DIR = path.resolve(__dirname, '..', 'uploads');
+fs.mkdirSync(UPLOADS_DIR, { recursive: true });
+
+const PORT = Number(process.env.PORT || 4000);
+const HOST = process.env.HOST || '0.0.0.0';
+
+await initPgDatabase();
+
+const MIME_TYPES = {
+  '.png': 'image/png',
+  '.jpg': 'image/jpeg',
+  '.jpeg': 'image/jpeg',
+  '.webp': 'image/webp',
+  '.gif': 'image/gif',
+  '.svg': 'image/svg+xml'
+};
+
+function setCorsHeaders(res) {
+  res.setHeader('Access-Control-Allow-Origin', '*');
+  res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
+  res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
+  res.setHeader('Access-Control-Max-Age', '86400');
+}
+
+function sendJson(res, status, data) {
+  setCorsHeaders(res);
+  const body = JSON.stringify(data);
+  res.writeHead(status, {
+    'Content-Type': 'application/json; charset=utf-8',
+    'Cache-Control': 'no-store'
+  });
+  res.end(body);
+}
+
+function sendError(res, status, message, extra = {}) {
+  sendJson(res, status, { error: message, ...extra });
+}
+
+function readJsonBody(req, maxBytes = 10 * 1024 * 1024) {
+  return new Promise((resolve, reject) => {
+    const chunks = [];
+    let total = 0;
+    req.on('data', chunk => {
+      total += chunk.length;
+      if (total > maxBytes) {
+        reject(new Error('Request payload too large'));
+        req.destroy();
+        return;
+      }
+      chunks.push(chunk);
+    });
+    req.on('end', () => {
+      const raw = Buffer.concat(chunks).toString('utf8');
+      if (!raw) return resolve({});
+      try {
+        resolve(JSON.parse(raw));
+      } catch {
+        reject(new Error('Invalid JSON payload'));
+      }
+    });
+    req.on('error', reject);
+  });
+}
+
+async function getAuthenticatedUser(req) {
+  const token = parseAuthToken(req);
+  if (!token) return null;
+  const { rows } = await query(
+    `SELECT u.id, u.name, u.email, u.phone, u.role, u.created_at, s.expires_at
+     FROM sessions s
+     JOIN users u ON u.id = s.user_id
+     WHERE s.token = $1`,
+    [token]
+  );
+  const row = rows[0];
+  if (!row) return null;
+  if (new Date(row.expires_at).getTime() < Date.now()) {
+    await query('DELETE FROM sessions WHERE token = $1', [token]);
+    return null;
+  }
+  return {
+    id: Number(row.id),
+    name: row.name,
+    email: row.email,
+    phone: row.phone,
+    role: row.role,
+    created_at: row.created_at,
+    token
+  };
+}
+
+async function createSession(userId, hours = 72) {
+  const token = generateToken();
+  const expiresAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
+  await query('INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, $3)', [token, userId, expiresAt]);
+  return { token, expiresAt };
+}
+
+async function requireAuth(req, res) {
+  const user = await getAuthenticatedUser(req);
+  if (!user) {
+    sendError(res, 401, 'Authentication required');
+    return null;
+  }
+  return user;
+}
+
+async function requireAdmin(req, res) {
+  const user = await requireAuth(req, res);
+  if (!user) return null;
+  if (user.role !== 'admin') {
+    sendError(res, 403, 'Admin officer privileges required');
+    return null;
+  }
+  return user;
+}
+
+function serveUpload(res, filename, isHead = false) {
+  const safeName = path.basename(filename);
+  const filePath = path.join(UPLOADS_DIR, safeName);
+  if (!filePath.startsWith(UPLOADS_DIR) || !fs.existsSync(filePath)) {
+    sendError(res, 404, 'Image not found');
+    return;
+  }
+  const ext = path.extname(safeName).toLowerCase();
+  const contentType = MIME_TYPES[ext] || 'application/octet-stream';
+  const stat = fs.statSync(filePath);
+  setCorsHeaders(res);
+  res.writeHead(200, {
+    'Content-Type': contentType,
+    'Content-Length': stat.size,
+    'Cache-Control': 'public, max-age=300'
+  });
+  if (isHead) {
+    res.end();
+    return;
+  }
+  fs.createReadStream(filePath).pipe(res);
+}
+
+async function computeOrderTotals(client, items, couponCode, settings) {
+  const freeThreshold = toNumber(settings.free_shipping_threshold, 1499);
+  const flatShipping = toNumber(settings.shipping_fee, 99);
+  const taxRate = toNumber(settings.tax_rate, 0);
+
+  let subtotal = 0;
+  for (const item of items) {
+    subtotal += Number(item.unit_price) * Number(item.qty);
+  }
+  subtotal = Math.round(subtotal * 100) / 100;
+
+  let discount = 0;
+  let appliedCoupon = null;
+
+  if (couponCode) {
+    const { rows } = await client.query('SELECT * FROM coupons WHERE UPPER(code) = UPPER($1)', [couponCode.trim()]);
+    const c = rows[0];
+    if (c && c.active) {
+      const notExpired = !c.expires_at || new Date(c.expires_at).getTime() + 86400000 >= Date.now();
+      const underLimit = c.max_uses === null || c.max_uses === undefined || c.used_count < c.max_uses;
+      const meetsMin = subtotal >= Number(c.min_order || 0);
+      if (notExpired && underLimit && meetsMin) {
+        discount = c.type === 'percent'
+          ? Math.round((subtotal * Number(c.value)) / 100 * 100) / 100
+          : Math.min(subtotal, Number(c.value));
+        appliedCoupon = c;
+      }
+    }
+  }
+
+  const afterDiscount = Math.max(0, subtotal - discount);
+  const shipping = afterDiscount >= freeThreshold || afterDiscount === 0 ? 0 : flatShipping;
+  const tax = taxRate > 0 ? Math.round((afterDiscount * taxRate) / 100 * 100) / 100 : 0;
+  const total = Math.round((afterDiscount + shipping + tax) * 100) / 100;
+
+  return { subtotal, discount, shipping, tax, total, freeThreshold, appliedCoupon };
+}
+
+async function getOrderWithItems(orderRow) {
+  if (!orderRow) return null;
+  const { rows: items } = await query('SELECT * FROM order_items WHERE order_id = $1 ORDER BY id ASC', [orderRow.id]);
+  return {
+    ...orderRow,
+    id: Number(orderRow.id),
+    subtotal: Number(orderRow.subtotal),
+    discount: Number(orderRow.discount),
+    shipping: Number(orderRow.shipping),
+    tax: Number(orderRow.tax),
+    total: Number(orderRow.total),
+    created_at: orderRow.created_at instanceof Date ? orderRow.created_at.toISOString() : String(orderRow.created_at),
+    items: items.map(i => ({ ...i, id: Number(i.id), unit_price: Number(i.unit_price), line_total: Number(i.line_total) }))
+  };
+}
+
+async function ensureUniqueSlug(table, baseSlug, excludeId = null) {
+  let candidate = slugify(baseSlug) || `item-${Date.now()}`;
+  let suffix = 1;
+  while (true) {
+    const { rows } = excludeId
+      ? await query(`SELECT id FROM ${table} WHERE slug = $1 AND id != $2`, [candidate, excludeId])
+      : await query(`SELECT id FROM ${table} WHERE slug = $1`, [candidate]);
+    if (rows.length === 0) return candidate;
+    suffix += 1;
+    candidate = `${slugify(baseSlug)}-${suffix}`;
+  }
+}
+
+const server = http.createServer(async (req, res) => {
+  try {
+    const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+    const pathname = urlObj.pathname;
+    const method = req.method || 'GET';
+
+    if (method === 'OPTIONS') {
+      setCorsHeaders(res);
+      res.writeHead(204);
+      res.end();
+      return;
+    }
+
+    if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/uploads/')) {
+      serveUpload(res, pathname.slice('/uploads/'.length), method === 'HEAD');
+      return;
+    }
+
+    if (method === 'GET' && pathname === '/api/health') {
+      return sendJson(res, 200, {
+        status: 'ok',
+        service: 'q7-brothers-backend',
+        database: 'supabase-postgresql',
+        sseClients: getConnectedClientCount(),
+        timestamp: new Date().toISOString()
+      });
+    }
+
+    if (method === 'GET' && pathname === '/api/events') {
+      addEventClient(res);
+      return;
+    }
+
+    // ==================== PUBLIC STOREFRONT ENDPOINTS ====================
+
+    if (method === 'GET' && pathname === '/api/storefront') {
+      const [settings, catRes, banRes, coupRes] = await Promise.all([
+        getAllSettings(),
+        query(`
+          SELECT c.*, (
+            SELECT COUNT(*)::int FROM products p WHERE p.category_id = c.id AND p.active = TRUE
+          ) AS product_count
+          FROM categories c WHERE c.active = TRUE
+          ORDER BY c.sort_order ASC, c.id ASC
+        `),
+        query('SELECT * FROM banners WHERE active = TRUE ORDER BY sort_order ASC, id ASC'),
+        query(`
+          SELECT code, type, value, min_order, expires_at
+          FROM coupons
+          WHERE active = TRUE AND (expires_at IS NULL OR expires_at >= CURRENT_DATE)
+          ORDER BY value DESC
+        `)
+      ]);
+      return sendJson(res, 200, {
+        settings,
+        categories: catRes.rows.map(c => ({ ...c, id: Number(c.id) })),
+        banners: banRes.rows.map(b => ({ ...b, id: Number(b.id) })),
+        promotions: coupRes.rows.map(c => ({ ...c, value: Number(c.value), min_order: Number(c.min_order) }))
+      });
+    }
+
+    if (method === 'GET' && pathname === '/api/categories') {
+      const { rows } = await query(`
+        SELECT c.*, (
+          SELECT COUNT(*)::int FROM products p WHERE p.category_id = c.id AND p.active = TRUE
+        ) AS product_count
+        FROM categories c WHERE c.active = TRUE
+        ORDER BY c.sort_order ASC, c.id ASC
+      `);
+      return sendJson(res, 200, { categories: rows.map(c => ({ ...c, id: Number(c.id) })) });
+    }
+
+    if (method === 'GET' && pathname === '/api/products') {
+      const search = (urlObj.searchParams.get('search') || '').trim().toLowerCase();
+      const category = (urlObj.searchParams.get('category') || '').trim().toLowerCase();
+      const size = (urlObj.searchParams.get('size') || '').trim().toUpperCase();
+      const featured = urlObj.searchParams.get('featured');
+      const minPrice = urlObj.searchParams.get('minPrice');
+      const maxPrice = urlObj.searchParams.get('maxPrice');
+      const sort = (urlObj.searchParams.get('sort') || 'featured').trim();
+
+      let sql = `
+        SELECT p.*, c.name AS category_name, c.slug AS category_slug
+        FROM products p
+        LEFT JOIN categories c ON c.id = p.category_id
+        WHERE p.active = TRUE
+      `;
+      const params = [];
+      let idx = 1;
+
+      if (category && category !== 'all') {
+        sql += ` AND LOWER(c.slug) = $${idx++}`;
+        params.push(category);
+      }
+      if (featured === '1' || featured === 'true') {
+        sql += ' AND p.featured = TRUE';
+      }
+      if (search) {
+        sql += ` AND (LOWER(p.name) LIKE $${idx} OR LOWER(p.description) LIKE $${idx} OR LOWER(p.sku) LIKE $${idx} OR LOWER(COALESCE(c.name, '')) LIKE $${idx})`;
+        params.push(`%${search}%`);
+        idx++;
+      }
+      if (minPrice !== null && minPrice !== '' && Number.isFinite(Number(minPrice))) {
+        sql += ` AND p.price >= $${idx++}`;
+        params.push(Number(minPrice));
+      }
+      if (maxPrice !== null && maxPrice !== '' && Number.isFinite(Number(maxPrice))) {
+        sql += ` AND p.price <= $${idx++}`;
+        params.push(Number(maxPrice));
+      }
+
+      switch (sort) {
+        case 'price_asc': sql += ' ORDER BY p.price ASC, p.id DESC'; break;
+        case 'price_desc': sql += ' ORDER BY p.price DESC, p.id DESC'; break;
+        case 'newest': sql += ' ORDER BY p.created_at DESC, p.id DESC'; break;
+        case 'rating': sql += ' ORDER BY p.rating DESC, p.review_count DESC'; break;
+        default: sql += ' ORDER BY p.featured DESC, p.id ASC';
+      }
+
+      const { rows } = await query(sql, params);
+      let products = rows.map(serializeProduct);
+      if (size && size !== 'ALL') {
+        products = products.filter(p => p.sizes.map(s => String(s).toUpperCase()).includes(size));
+      }
+      return sendJson(res, 200, { products, total: products.length });
+    }
+
+    const productMatch = pathname.match(/^\/api\/products\/([^/]+)$/);
+    if (method === 'GET' && productMatch) {
+      const idOrSlug = decodeURIComponent(productMatch[1]);
+      const isId = /^\d+$/.test(idOrSlug);
+      const { rows } = await query(
+        `SELECT p.*, c.name AS category_name, c.slug AS category_slug
+         FROM products p
+         LEFT JOIN categories c ON c.id = p.category_id
+         WHERE ${isId ? 'p.id = $1' : 'p.slug = $1'} AND p.active = TRUE`,
+        [isId ? Number(idOrSlug) : idOrSlug]
+      );
+      if (rows.length === 0) return sendError(res, 404, 'Product not found');
+      const product = rows[0];
+      const { rows: reviews } = await query(
+        `SELECT id, customer_name, rating, title, comment, verified_purchase, created_at
+         FROM reviews WHERE product_id = $1 ORDER BY created_at DESC, id DESC`,
+        [product.id]
+      );
+      return sendJson(res, 200, { product: serializeProduct(product), reviews });
+    }
+
+    const reviewMatch = pathname.match(/^\/api\/products\/(\d+)\/reviews$/);
+    if (method === 'POST' && reviewMatch) {
+      const productId = Number(reviewMatch[1]);
+      const { rows: pRows } = await query('SELECT id FROM products WHERE id = $1 AND active = TRUE', [productId]);
+      if (pRows.length === 0) return sendError(res, 404, 'Product not found');
+
+      const body = await readJsonBody(req);
+      const customerName = sanitizeString(body.customer_name, 80);
+      const rating = Math.min(5, Math.max(1, Math.round(toNumber(body.rating, 5))));
+      const title = sanitizeString(body.title, 120);
+      const comment = sanitizeString(body.comment, 1000);
+      if (!customerName || !comment) return sendError(res, 400, 'Name and review comment are required');
+
+      await query(
+        `INSERT INTO reviews (product_id, customer_name, rating, title, comment, verified_purchase)
+         VALUES ($1, $2, $3, $4, $5, TRUE)`,
+        [productId, customerName, rating, title, comment]
+      );
+
+      const { rows: stats } = await query('SELECT AVG(rating)::float AS avg_rating, COUNT(*)::int AS cnt FROM reviews WHERE product_id = $1', [productId]);
+      const avg = Math.round(Number(stats[0].avg_rating || 5) * 10) / 10;
+      const cnt = Number(stats[0].cnt || 1);
+      await query('UPDATE products SET rating = $1, review_count = $2, updated_at = NOW() WHERE id = $3', [avg, cnt, productId]);
+
+      broadcastEvent('products', 'review_added', { productId });
+      return sendJson(res, 201, { message: 'Review submitted successfully', rating: avg, review_count: cnt });
+    }
+
+    if (method === 'POST' && pathname === '/api/coupons/validate') {
+      const body = await readJsonBody(req);
+      const code = sanitizeString(body.code, 40).toUpperCase();
+      const subtotal = toNumber(body.subtotal, 0);
+      if (!code) return sendError(res, 400, 'Coupon code is required');
+
+      const { rows } = await query('SELECT * FROM coupons WHERE UPPER(code) = UPPER($1)', [code]);
+      const c = rows[0];
+      if (!c || !c.active) return sendError(res, 404, 'Invalid or inactive coupon code');
+      if (c.expires_at && new Date(c.expires_at).getTime() + 86400000 < Date.now()) {
+        return sendError(res, 400, 'This coupon has expired');
+      }
+      if (c.max_uses !== null && c.max_uses !== undefined && c.used_count >= c.max_uses) {
+        return sendError(res, 400, 'This coupon has reached its usage limit');
+      }
+      if (subtotal < Number(c.min_order || 0)) {
+        return sendError(res, 400, `Minimum order amount of ${c.min_order} required for ${c.code}`);
+      }
+
+      const discount = c.type === 'percent'
+        ? Math.round((subtotal * Number(c.value)) / 100 * 100) / 100
+        : Math.min(subtotal, Number(c.value));
+
+      return sendJson(res, 200, {
+        valid: true,
+        coupon: { code: c.code, type: c.type, value: Number(c.value), min_order: Number(c.min_order) },
+        discount
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/subscribers') {
+      const body = await readJsonBody(req);
+      const email = sanitizeString(body.email, 160).toLowerCase();
+      if (!isValidEmail(email)) return sendError(res, 400, 'Please enter a valid email address');
+      await query('INSERT INTO subscribers (email) VALUES ($1) ON CONFLICT (email) DO NOTHING', [email]);
+      broadcastEvent('subscribers', 'created');
+      return sendJson(res, 201, { message: 'Welcome to the Q7 Brothers inner circle!' });
+    }
+
+    if (method === 'POST' && pathname === '/api/orders') {
+      const body = await readJsonBody(req);
+      const user = await getAuthenticatedUser(req);
+      const customerName = sanitizeString(body.customer_name, 100);
+      const email = sanitizeString(body.email, 160).toLowerCase();
+      const phone = sanitizeString(body.phone, 30);
+      const address = sanitizeString(body.address, 300);
+      const city = sanitizeString(body.city, 80);
+      const state = sanitizeString(body.state, 80);
+      const postalCode = sanitizeString(body.postal_code, 20);
+      const paymentMethod = sanitizeString(body.payment_method || 'COD', 30);
+      const couponCode = sanitizeString(body.coupon_code || '', 40);
+      const notes = sanitizeString(body.notes || '', 400);
+      const rawItems = Array.isArray(body.items) ? body.items : [];
+
+      if (!customerName || !isValidEmail(email) || !phone || !address || !city || !state || !postalCode) {
+        return sendError(res, 400, 'Please complete all required shipping details');
+      }
+      if (rawItems.length === 0) return sendError(res, 400, 'Your cart is empty');
+
+      const settings = await getAllSettings();
+      let createdOrder = null;
+
+      try {
+        createdOrder = await withTransaction(async (client) => {
+          const verifiedItems = [];
+          for (const item of rawItems) {
+            const prodId = Number(item.product_id);
+            const qty = Math.max(1, toPositiveInt(item.qty, 1));
+            const { rows: pRows } = await client.query('SELECT * FROM products WHERE id = $1 AND active = TRUE FOR UPDATE', [prodId]);
+            const prod = pRows[0];
+            if (!prod) throw new Error(`Product ID ${prodId} is no longer available`);
+            if (prod.stock_qty < qty) throw new Error(`Only ${prod.stock_qty} unit(s) left in stock for "${prod.name}"`);
+            verifiedItems.push({
+              product_id: Number(prod.id),
+              product_name: prod.name,
+              sku: prod.sku,
+              size: sanitizeString(item.size || 'M', 16),
+              color: sanitizeString(item.color || '', 50),
+              qty,
+              unit_price: Number(prod.price),
+              line_total: Math.round(Number(prod.price) * qty * 100) / 100,
+              image_url: prod.image_url || '/uploads/q7-logo.png'
+            });
+          }
+
+          const totals = await computeOrderTotals(client, verifiedItems, couponCode, settings);
+          const orderNumber = generateOrderNumber();
+
+          const { rows: oRows } = await client.query(
+            `INSERT INTO orders (
+              order_number, customer_id, customer_name, email, phone,
+              address, city, state, postal_code, payment_method,
+              subtotal, discount, shipping, tax, total, coupon_code, status, notes
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pending',$17)
+            RETURNING *`,
+            [
+              orderNumber, user ? user.id : null, customerName, email, phone,
+              address, city, state, postalCode, paymentMethod,
+              totals.subtotal, totals.discount, totals.shipping, totals.tax, totals.total,
+              totals.appliedCoupon ? totals.appliedCoupon.code : '', notes
+            ]
+          );
+          const orderRow = oRows[0];
+
+          for (const vi of verifiedItems) {
+            await client.query(
+              `INSERT INTO order_items (order_id, product_id, product_name, sku, size, color, qty, unit_price, line_total, image_url)
+               VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
+              [orderRow.id, vi.product_id, vi.product_name, vi.sku, vi.size, vi.color, vi.qty, vi.unit_price, vi.line_total, vi.image_url]
+            );
+            await client.query('UPDATE products SET stock_qty = stock_qty - $1, updated_at = NOW() WHERE id = $2', [vi.qty, vi.product_id]);
+          }
+
+          if (totals.appliedCoupon) {
+            await client.query('UPDATE coupons SET used_count = used_count + 1 WHERE id = $1', [totals.appliedCoupon.id]);
+          }
+
+          return orderRow;
+        });
+      } catch (txErr) {
+        return sendError(res, 400, txErr.message || 'Unable to place order');
+      }
+
+      const fullOrder = await getOrderWithItems(createdOrder);
+      broadcastEvent('orders', 'created', { orderNumber: fullOrder.order_number });
+      broadcastEvent('products', 'stock_updated');
+      return sendJson(res, 201, { order: fullOrder });
+    }
+
+    if (method === 'GET' && pathname === '/api/orders/track') {
+      const orderNumber = (urlObj.searchParams.get('order_number') || '').trim().toUpperCase();
+      const email = (urlObj.searchParams.get('email') || '').trim().toLowerCase();
+      if (!orderNumber || !email) return sendError(res, 400, 'Order number and email are required');
+      const { rows } = await query('SELECT * FROM orders WHERE UPPER(order_number) = $1 AND LOWER(email) = $2', [orderNumber, email]);
+      if (rows.length === 0) return sendError(res, 404, 'No order found matching those details');
+      return sendJson(res, 200, { order: await getOrderWithItems(rows[0]) });
+    }
+
+    // ==================== AUTH ENDPOINTS ====================
+
+    if (method === 'POST' && pathname === '/api/auth/register') {
+      const body = await readJsonBody(req);
+      const name = sanitizeString(body.name, 100);
+      const email = sanitizeString(body.email, 160).toLowerCase();
+      const phone = sanitizeString(body.phone || '', 30);
+      const password = String(body.password || '');
+      if (!name || !isValidEmail(email) || password.length < 6) {
+        return sendError(res, 400, 'Name, valid email, and password (min 6 chars) are required');
+      }
+      const { rows: dup } = await query('SELECT id FROM users WHERE LOWER(email) = $1', [email]);
+      if (dup.length > 0) return sendError(res, 409, 'An account with this email already exists');
+
+      const { rows } = await query(
+        `INSERT INTO users (name, email, password_hash, phone, role)
+         VALUES ($1, $2, $3, $4, 'customer')
+         RETURNING id, name, email, phone, role, created_at`,
+        [name, email, hashPassword(password), phone]
+      );
+      const user = rows[0];
+      const { token } = await createSession(user.id, 168);
+      broadcastEvent('customers', 'created');
+      return sendJson(res, 201, { token, user: { ...user, id: Number(user.id) } });
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/login') {
+      const body = await readJsonBody(req);
+      const email = sanitizeString(body.email, 160).toLowerCase();
+      const password = String(body.password || '');
+      if (!email || !password) return sendError(res, 400, 'Email and password are required');
+
+      const { rows } = await query('SELECT * FROM users WHERE LOWER(email) = $1', [email]);
+      const user = rows[0];
+      if (!user || !verifyPassword(password, user.password_hash)) {
+        return sendError(res, 401, 'Invalid email or password');
+      }
+      const { token } = await createSession(user.id, user.role === 'admin' ? 48 : 168);
+      return sendJson(res, 200, {
+        token,
+        user: { id: Number(user.id), name: user.name, email: user.email, phone: user.phone, role: user.role, created_at: user.created_at }
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/logout') {
+      const token = parseAuthToken(req);
+      if (token) await query('DELETE FROM sessions WHERE token = $1', [token]);
+      return sendJson(res, 200, { message: 'Logged out' });
+    }
+
+    if (method === 'GET' && pathname === '/api/auth/me') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const { token: _t, ...safeUser } = user;
+      return sendJson(res, 200, { user: safeUser });
+    }
+
+    if (method === 'GET' && pathname === '/api/account/orders') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const { rows } = await query(
+        'SELECT * FROM orders WHERE customer_id = $1 OR LOWER(email) = LOWER($2) ORDER BY created_at DESC, id DESC',
+        [user.id, user.email]
+      );
+      const orders = await Promise.all(rows.map(getOrderWithItems));
+      return sendJson(res, 200, { orders });
+    }
+
+    // ==================== BACK-OFFICE ADMIN ENDPOINTS ====================
+
+    if (method === 'GET' && pathname === '/api/admin/dashboard') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+
+      const [revRes, pendRes, prodRes, custRes, subRes, recentRes, lowRes, statusRes, catRes] = await Promise.all([
+        query("SELECT COALESCE(SUM(total), 0)::float AS total_revenue, COUNT(*)::int AS order_count FROM orders WHERE status != 'cancelled'"),
+        query("SELECT COUNT(*)::int AS cnt FROM orders WHERE status = 'pending'"),
+        query(`
+          SELECT
+            COUNT(*)::int AS total_products,
+            SUM(CASE WHEN active = TRUE THEN 1 ELSE 0 END)::int AS active_products,
+            SUM(CASE WHEN stock_qty <= low_stock_threshold THEN 1 ELSE 0 END)::int AS low_stock_count,
+            SUM(CASE WHEN stock_qty = 0 THEN 1 ELSE 0 END)::int AS out_of_stock_count
+          FROM products
+        `),
+        query("SELECT COUNT(*)::int AS cnt FROM users WHERE role = 'customer'"),
+        query('SELECT COUNT(*)::int AS cnt FROM subscribers'),
+        query('SELECT * FROM orders ORDER BY created_at DESC, id DESC LIMIT 8'),
+        query(`
+          SELECT p.*, c.name AS category_name, c.slug AS category_slug
+          FROM products p LEFT JOIN categories c ON c.id = p.category_id
+          WHERE p.stock_qty <= p.low_stock_threshold ORDER BY p.stock_qty ASC LIMIT 8
+        `),
+        query('SELECT status, COUNT(*)::int AS count, COALESCE(SUM(total), 0)::float AS revenue FROM orders GROUP BY status'),
+        query(`
+          SELECT c.name, COUNT(p.id)::int AS product_count, COALESCE(SUM(p.stock_qty), 0)::int AS total_stock
+          FROM categories c LEFT JOIN products p ON p.category_id = c.id
+          GROUP BY c.id ORDER BY c.sort_order ASC
+        `)
+      ]);
+
+      return sendJson(res, 200, {
+        kpis: {
+          total_revenue: Number(revRes.rows[0].total_revenue || 0),
+          total_orders: Number(revRes.rows[0].order_count || 0),
+          pending_orders: Number(pendRes.rows[0].cnt || 0),
+          total_products: Number(prodRes.rows[0].total_products || 0),
+          active_products: Number(prodRes.rows[0].active_products || 0),
+          low_stock_count: Number(prodRes.rows[0].low_stock_count || 0),
+          out_of_stock_count: Number(prodRes.rows[0].out_of_stock_count || 0),
+          customers: Number(custRes.rows[0].cnt || 0),
+          subscribers: Number(subRes.rows[0].cnt || 0)
+        },
+        recentOrders: await Promise.all(recentRes.rows.map(getOrderWithItems)),
+        lowStockProducts: lowRes.rows.map(serializeProduct),
+        statusBreakdown: statusRes.rows,
+        categoryBreakdown: catRes.rows,
+        liveStorefrontListeners: getConnectedClientCount()
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/admin/upload') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const body = await readJsonBody(req, 12 * 1024 * 1024);
+      const dataUrl = String(body.dataUrl || '');
+      const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) return sendError(res, 400, 'Invalid image format. Allowed: PNG, JPG, WEBP, GIF.');
+      const extMap = { png: '.png', jpeg: '.jpg', jpg: '.jpg', webp: '.webp', gif: '.gif' };
+      const filename = `q7-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${extMap[match[1]]}`;
+      const buffer = Buffer.from(match[2], 'base64');
+      if (buffer.length > 6 * 1024 * 1024) return sendError(res, 400, 'Image exceeds 6MB limit');
+      fs.writeFileSync(path.join(UPLOADS_DIR, filename), buffer);
+      await logAudit(admin.email, 'UPLOAD', 'media', filename, `Uploaded ${filename}`);
+      return sendJson(res, 201, { url: `/uploads/${filename}`, filename });
+    }
+
+    // Admin Products CRUD
+    if (method === 'GET' && pathname === '/api/admin/products') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const { rows } = await query(`
+        SELECT p.*, c.name AS category_name, c.slug AS category_slug
+        FROM products p LEFT JOIN categories c ON c.id = p.category_id
+        ORDER BY p.updated_at DESC, p.id DESC
+      `);
+      return sendJson(res, 200, { products: rows.map(serializeProduct) });
+    }
+
+    if (method === 'POST' && pathname === '/api/admin/products') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const body = await readJsonBody(req);
+      const name = sanitizeString(body.name, 140);
+      const sku = sanitizeString(body.sku || `Q7-${crypto.randomInt(1000, 9999)}`, 40).toUpperCase();
+      if (!name) return sendError(res, 400, 'Product name is required');
+
+      const { rows: dup } = await query('SELECT id FROM products WHERE UPPER(sku) = $1', [sku]);
+      if (dup.length > 0) return sendError(res, 409, `SKU "${sku}" already exists`);
+
+      const slug = await ensureUniqueSlug('products', body.slug || name);
+      const categoryId = body.category_id ? Number(body.category_id) : null;
+      const description = sanitizeString(body.description || '', 2000);
+      const material = sanitizeString(body.material || '100% Combed Cotton', 160);
+      const fit = sanitizeString(body.fit || 'Regular Fit', 80);
+      const price = Math.max(0, toNumber(body.price, 0));
+      const comparePrice = body.compare_price !== '' && body.compare_price !== null && body.compare_price !== undefined ? Math.max(0, toNumber(body.compare_price, 0)) : null;
+      const badge = sanitizeString(body.badge || '', 24).toUpperCase();
+      const sizes = Array.isArray(body.sizes) && body.sizes.length > 0 ? body.sizes.map(s => sanitizeString(s, 10).toUpperCase()).filter(Boolean) : ['S', 'M', 'L', 'XL', 'XXL'];
+      const colors = Array.isArray(body.colors) && body.colors.length > 0 ? body.colors.map(c => ({ name: sanitizeString(c.name || 'Black', 40), hex: sanitizeString(c.hex || '#111111', 20) })) : [{ name: 'Obsidian Black', hex: '#111111' }];
+      const stockQty = toPositiveInt(body.stock_qty, 0);
+      const lowStockThreshold = toPositiveInt(body.low_stock_threshold, 10);
+      const featured = Boolean(body.featured);
+      const active = body.active !== false;
+      const imageUrl = sanitizeImageUrl(body.image_url) || '/uploads/q7-logo.png';
+      const gallery = Array.isArray(body.gallery) && body.gallery.length > 0 ? body.gallery.map(sanitizeImageUrl).filter(Boolean) : [imageUrl];
+
+      const { rows } = await query(
+        `INSERT INTO products (
+          sku, name, slug, category_id, description, material, fit,
+          price, compare_price, badge, sizes_json, colors_json,
+          stock_qty, low_stock_threshold, featured, active, image_url, gallery_json
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17,$18::jsonb)
+        RETURNING *`,
+        [
+          sku, name, slug, categoryId, description, material, fit,
+          price, comparePrice, badge, JSON.stringify(sizes), JSON.stringify(colors),
+          stockQty, lowStockThreshold, featured, active, imageUrl, JSON.stringify(gallery)
+        ]
+      );
+      const createdId = rows[0].id;
+      const { rows: full } = await query(
+        `SELECT p.*, c.name AS category_name, c.slug AS category_slug
+         FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = $1`,
+        [createdId]
+      );
+      await logAudit(admin.email, 'CREATE', 'product', createdId, `Created "${name}" (${sku}) at ${price}`);
+      broadcastEvent('products', 'created', { productId: Number(createdId), name });
+      return sendJson(res, 201, { product: serializeProduct(full[0]) });
+    }
+
+    const adminProdMatch = pathname.match(/^\/api\/admin\/products\/(\d+)$/);
+    if (adminProdMatch) {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const id = Number(adminProdMatch[1]);
+      const { rows: exRows } = await query('SELECT * FROM products WHERE id = $1', [id]);
+      const existing = exRows[0];
+      if (!existing) return sendError(res, 404, 'Product not found');
+
+      if (method === 'PUT' || method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const name = body.name !== undefined ? sanitizeString(body.name, 140) : existing.name;
+        const sku = body.sku !== undefined ? sanitizeString(body.sku, 40).toUpperCase() : existing.sku;
+        if (!name) return sendError(res, 400, 'Product name cannot be empty');
+
+        const { rows: dup } = await query('SELECT id FROM products WHERE UPPER(sku) = $1 AND id != $2', [sku, id]);
+        if (dup.length > 0) return sendError(res, 409, `SKU "${sku}" is already used by another product`);
+
+        const slug = body.name !== undefined && body.name !== existing.name ? await ensureUniqueSlug('products', body.slug || name, id) : existing.slug;
+        const categoryId = body.category_id !== undefined ? (body.category_id ? Number(body.category_id) : null) : existing.category_id;
+        const description = body.description !== undefined ? sanitizeString(body.description, 2000) : existing.description;
+        const material = body.material !== undefined ? sanitizeString(body.material, 160) : existing.material;
+        const fit = body.fit !== undefined ? sanitizeString(body.fit, 80) : existing.fit;
+        const price = body.price !== undefined ? Math.max(0, toNumber(body.price, existing.price)) : existing.price;
+        const comparePrice = body.compare_price !== undefined ? (body.compare_price === '' || body.compare_price === null ? null : Math.max(0, toNumber(body.compare_price, 0))) : existing.compare_price;
+        const badge = body.badge !== undefined ? sanitizeString(body.badge, 24).toUpperCase() : existing.badge;
+        const sizesJson = body.sizes !== undefined ? JSON.stringify((Array.isArray(body.sizes) ? body.sizes : []).map(s => sanitizeString(s, 10).toUpperCase()).filter(Boolean)) : JSON.stringify(existing.sizes_json);
+        const colorsJson = body.colors !== undefined ? JSON.stringify((Array.isArray(body.colors) ? body.colors : []).map(c => ({ name: sanitizeString(c.name || 'Black', 40), hex: sanitizeString(c.hex || '#111111', 20) }))) : JSON.stringify(existing.colors_json);
+        const stockQty = body.stock_qty !== undefined ? toPositiveInt(body.stock_qty, existing.stock_qty) : existing.stock_qty;
+        const lowStockThreshold = body.low_stock_threshold !== undefined ? toPositiveInt(body.low_stock_threshold, existing.low_stock_threshold) : existing.low_stock_threshold;
+        const featured = body.featured !== undefined ? Boolean(body.featured) : Boolean(existing.featured);
+        const active = body.active !== undefined ? Boolean(body.active) : Boolean(existing.active);
+        const imageUrl = body.image_url !== undefined ? (sanitizeImageUrl(body.image_url) || existing.image_url) : existing.image_url;
+        const galleryJson = body.gallery !== undefined ? JSON.stringify((Array.isArray(body.gallery) ? body.gallery : []).map(sanitizeImageUrl).filter(Boolean)) : (imageUrl !== existing.image_url ? JSON.stringify([imageUrl]) : JSON.stringify(existing.gallery_json));
+
+        await query(
+          `UPDATE products SET
+            sku=$1, name=$2, slug=$3, category_id=$4, description=$5, material=$6, fit=$7,
+            price=$8, compare_price=$9, badge=$10, sizes_json=$11::jsonb, colors_json=$12::jsonb,
+            stock_qty=$13, low_stock_threshold=$14, featured=$15, active=$16,
+            image_url=$17, gallery_json=$18::jsonb, updated_at=NOW()
+          WHERE id=$19`,
+          [sku, name, slug, categoryId, description, material, fit, price, comparePrice, badge, sizesJson, colorsJson, stockQty, lowStockThreshold, featured, active, imageUrl, galleryJson, id]
+        );
+        const { rows: full } = await query(
+          `SELECT p.*, c.name AS category_name, c.slug AS category_slug
+           FROM products p LEFT JOIN categories c ON c.id = p.category_id WHERE p.id = $1`,
+          [id]
+        );
+        await logAudit(admin.email, 'UPDATE', 'product', id, `Updated "${name}" (price=${price}, stock=${stockQty}, active=${active})`);
+        broadcastEvent('products', 'updated', { productId: id, name });
+        return sendJson(res, 200, { product: serializeProduct(full[0]) });
+      }
+
+      if (method === 'DELETE') {
+        await query('DELETE FROM products WHERE id = $1', [id]);
+        await logAudit(admin.email, 'DELETE', 'product', id, `Deleted "${existing.name}" (${existing.sku})`);
+        broadcastEvent('products', 'deleted', { productId: id, name: existing.name });
+        return sendJson(res, 200, { message: 'Product deleted' });
+      }
+    }
+
+    // Admin Categories CRUD
+    if (method === 'GET' && pathname === '/api/admin/categories') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const { rows } = await query(`
+        SELECT c.*, (SELECT COUNT(*)::int FROM products p WHERE p.category_id = c.id) AS product_count
+        FROM categories c ORDER BY c.sort_order ASC, c.id ASC
+      `);
+      return sendJson(res, 200, { categories: rows.map(c => ({ ...c, id: Number(c.id) })) });
+    }
+
+    if (method === 'POST' && pathname === '/api/admin/categories') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const body = await readJsonBody(req);
+      const name = sanitizeString(body.name, 80);
+      if (!name) return sendError(res, 400, 'Category name is required');
+      const slug = await ensureUniqueSlug('categories', body.slug || name);
+      const { rows } = await query(
+        `INSERT INTO categories (name, slug, description, image_url, sort_order, active)
+         VALUES ($1,$2,$3,$4,$5,$6) RETURNING *`,
+        [name, slug, sanitizeString(body.description || '', 300), sanitizeImageUrl(body.image_url) || '/uploads/q7-logo.png', toPositiveInt(body.sort_order, 0), body.active !== false]
+      );
+      await logAudit(admin.email, 'CREATE', 'category', rows[0].id, `Created category "${name}"`);
+      broadcastEvent('storefront', 'category_created', { categoryId: Number(rows[0].id) });
+      return sendJson(res, 201, { category: { ...rows[0], id: Number(rows[0].id) } });
+    }
+
+    const adminCatMatch = pathname.match(/^\/api\/admin\/categories\/(\d+)$/);
+    if (adminCatMatch) {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const id = Number(adminCatMatch[1]);
+      const { rows: exRows } = await query('SELECT * FROM categories WHERE id = $1', [id]);
+      const existing = exRows[0];
+      if (!existing) return sendError(res, 404, 'Category not found');
+
+      if (method === 'PUT' || method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const name = body.name !== undefined ? sanitizeString(body.name, 80) : existing.name;
+        const slug = body.name !== undefined && body.name !== existing.name ? await ensureUniqueSlug('categories', body.slug || name, id) : existing.slug;
+        const { rows } = await query(
+          `UPDATE categories SET name=$1, slug=$2, description=$3, image_url=$4, sort_order=$5, active=$6, updated_at=NOW() WHERE id=$7 RETURNING *`,
+          [name, slug, body.description !== undefined ? sanitizeString(body.description, 300) : existing.description, body.image_url !== undefined ? (sanitizeImageUrl(body.image_url) || existing.image_url) : existing.image_url, body.sort_order !== undefined ? toPositiveInt(body.sort_order, existing.sort_order) : existing.sort_order, body.active !== undefined ? Boolean(body.active) : Boolean(existing.active), id]
+        );
+        await logAudit(admin.email, 'UPDATE', 'category', id, `Updated category "${name}"`);
+        broadcastEvent('storefront', 'category_updated', { categoryId: id });
+        return sendJson(res, 200, { category: { ...rows[0], id: Number(rows[0].id) } });
+      }
+      if (method === 'DELETE') {
+        await query('DELETE FROM categories WHERE id = $1', [id]);
+        await logAudit(admin.email, 'DELETE', 'category', id, `Deleted category "${existing.name}"`);
+        broadcastEvent('storefront', 'category_deleted', { categoryId: id });
+        return sendJson(res, 200, { message: 'Category deleted' });
+      }
+    }
+
+    // Admin Orders
+    if (method === 'GET' && pathname === '/api/admin/orders') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const statusFilter = (urlObj.searchParams.get('status') || '').trim().toLowerCase();
+      const search = (urlObj.searchParams.get('search') || '').trim().toLowerCase();
+
+      let sql = 'SELECT * FROM orders WHERE 1=1';
+      const params = [];
+      let idx = 1;
+      if (statusFilter && statusFilter !== 'all') { sql += ` AND status = $${idx++}`; params.push(statusFilter); }
+      if (search) { sql += ` AND (LOWER(order_number) LIKE $${idx} OR LOWER(customer_name) LIKE $${idx} OR LOWER(email) LIKE $${idx} OR LOWER(phone) LIKE $${idx})`; params.push(`%${search}%`); idx++; }
+      sql += ' ORDER BY created_at DESC, id DESC';
+
+      const { rows } = await query(sql, params);
+      return sendJson(res, 200, { orders: await Promise.all(rows.map(getOrderWithItems)) });
+    }
+
+    const adminOrderStatusMatch = pathname.match(/^\/api\/admin\/orders\/(\d+)\/status$/);
+    if (method === 'PATCH' && adminOrderStatusMatch) {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const id = Number(adminOrderStatusMatch[1]);
+      const { rows: oRows } = await query('SELECT * FROM orders WHERE id = $1', [id]);
+      const order = oRows[0];
+      if (!order) return sendError(res, 404, 'Order not found');
+
+      const body = await readJsonBody(req);
+      const status = sanitizeString(body.status, 20).toLowerCase();
+      if (!ALLOWED_ORDER_STATUSES.includes(status)) return sendError(res, 400, `Invalid status. Allowed: ${ALLOWED_ORDER_STATUSES.join(', ')}`);
+
+      const { rows: upd } = await query('UPDATE orders SET status=$1, updated_at=NOW() WHERE id=$2 RETURNING *', [status, id]);
+      await logAudit(admin.email, 'UPDATE_STATUS', 'order', order.order_number, `${order.status} → ${status}`);
+      broadcastEvent('orders', 'status_updated', { orderId: id, orderNumber: order.order_number, status });
+      return sendJson(res, 200, { order: await getOrderWithItems(upd[0]) });
+    }
+
+    // Admin Coupons
+    if (method === 'GET' && pathname === '/api/admin/coupons') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const { rows } = await query('SELECT * FROM coupons ORDER BY id DESC');
+      return sendJson(res, 200, { coupons: rows.map(c => ({ ...c, id: Number(c.id), value: Number(c.value), min_order: Number(c.min_order) })) });
+    }
+
+    if (method === 'POST' && pathname === '/api/admin/coupons') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const body = await readJsonBody(req);
+      const code = sanitizeString(body.code, 40).toUpperCase();
+      const type = body.type === 'fixed' ? 'fixed' : 'percent';
+      const value = Math.max(0, toNumber(body.value, 0));
+      if (!code || value <= 0) return sendError(res, 400, 'Coupon code and positive value are required');
+      const { rows: dup } = await query('SELECT id FROM coupons WHERE UPPER(code) = $1', [code]);
+      if (dup.length > 0) return sendError(res, 409, 'Coupon code already exists');
+
+      const { rows } = await query(
+        `INSERT INTO coupons (code, type, value, min_order, max_uses, active, expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
+        [code, type, value, Math.max(0, toNumber(body.min_order, 0)), body.max_uses ? toPositiveInt(body.max_uses, 100) : null, body.active !== false, sanitizeString(body.expires_at || '', 30) || null]
+      );
+      await logAudit(admin.email, 'CREATE', 'coupon', code, `${type} ${value}`);
+      broadcastEvent('storefront', 'coupon_updated');
+      return sendJson(res, 201, { coupon: rows[0] });
+    }
+
+    const adminCouponMatch = pathname.match(/^\/api\/admin\/coupons\/(\d+)$/);
+    if (adminCouponMatch) {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const id = Number(adminCouponMatch[1]);
+      const { rows: exRows } = await query('SELECT * FROM coupons WHERE id = $1', [id]);
+      const existing = exRows[0];
+      if (!existing) return sendError(res, 404, 'Coupon not found');
+
+      if (method === 'PATCH' || method === 'PUT') {
+        const body = await readJsonBody(req);
+        const { rows } = await query(
+          'UPDATE coupons SET active=$1, value=$2, min_order=$3, expires_at=$4 WHERE id=$5 RETURNING *',
+          [body.active !== undefined ? Boolean(body.active) : Boolean(existing.active), body.value !== undefined ? Math.max(0, toNumber(body.value, existing.value)) : existing.value, body.min_order !== undefined ? Math.max(0, toNumber(body.min_order, existing.min_order)) : existing.min_order, body.expires_at !== undefined ? (sanitizeString(body.expires_at, 30) || null) : existing.expires_at, id]
+        );
+        await logAudit(admin.email, 'UPDATE', 'coupon', existing.code, `active=${rows[0].active}`);
+        broadcastEvent('storefront', 'coupon_updated');
+        return sendJson(res, 200, { coupon: rows[0] });
+      }
+      if (method === 'DELETE') {
+        await query('DELETE FROM coupons WHERE id = $1', [id]);
+        await logAudit(admin.email, 'DELETE', 'coupon', existing.code, 'Deleted coupon');
+        broadcastEvent('storefront', 'coupon_updated');
+        return sendJson(res, 200, { message: 'Coupon deleted' });
+      }
+    }
+
+    // Admin Settings CMS
+    if (method === 'GET' && pathname === '/api/admin/settings') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      return sendJson(res, 200, { settings: await getAllSettings() });
+    }
+
+    if (method === 'PUT' && pathname === '/api/admin/settings') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const body = await readJsonBody(req);
+      const updates = body.settings && typeof body.settings === 'object' ? body.settings : body;
+      await withTransaction(async (client) => {
+        for (const [k, v] of Object.entries(updates)) {
+          const cleanKey = sanitizeString(k, 60);
+          if (!cleanKey) continue;
+          await client.query(
+            `INSERT INTO storefront_settings (key, value_json, updated_at)
+             VALUES ($1, $2::jsonb, NOW())
+             ON CONFLICT (key) DO UPDATE SET value_json = EXCLUDED.value_json, updated_at = NOW()`,
+            [cleanKey, JSON.stringify(v)]
+          );
+        }
+      });
+      await logAudit(admin.email, 'UPDATE', 'settings', 'storefront', `Updated keys: ${Object.keys(updates).join(', ')}`);
+      broadcastEvent('storefront', 'settings_updated');
+      return sendJson(res, 200, { settings: await getAllSettings(), message: 'Storefront settings saved to Supabase' });
+    }
+
+    // Admin Banners CMS
+    if (method === 'GET' && pathname === '/api/admin/banners') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const { rows } = await query('SELECT * FROM banners ORDER BY sort_order ASC, id ASC');
+      return sendJson(res, 200, { banners: rows.map(b => ({ ...b, id: Number(b.id) })) });
+    }
+
+    if (method === 'POST' && pathname === '/api/admin/banners') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const body = await readJsonBody(req);
+      const title = sanitizeString(body.title, 120);
+      if (!title) return sendError(res, 400, 'Banner title is required');
+      const { rows } = await query(
+        `INSERT INTO banners (title, subtitle, badge, cta_text, cta_link, image_url, placement, sort_order, active)
+         VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9) RETURNING *`,
+        [title, sanitizeString(body.subtitle || '', 260), sanitizeString(body.badge || '', 40).toUpperCase(), sanitizeString(body.cta_text || 'Shop Now', 40), sanitizeString(body.cta_link || '#catalog', 160), sanitizeImageUrl(body.image_url) || '/uploads/prod-obsidian-tee.jpg', sanitizeString(body.placement || 'hero', 30), toPositiveInt(body.sort_order, 0), body.active !== false]
+      );
+      await logAudit(admin.email, 'CREATE', 'banner', rows[0].id, `Created banner "${title}"`);
+      broadcastEvent('storefront', 'banner_updated');
+      return sendJson(res, 201, { banner: { ...rows[0], id: Number(rows[0].id) } });
+    }
+
+    const adminBannerMatch = pathname.match(/^\/api\/admin\/banners\/(\d+)$/);
+    if (adminBannerMatch) {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const id = Number(adminBannerMatch[1]);
+      const { rows: exRows } = await query('SELECT * FROM banners WHERE id = $1', [id]);
+      const existing = exRows[0];
+      if (!existing) return sendError(res, 404, 'Banner not found');
+
+      if (method === 'PUT' || method === 'PATCH') {
+        const body = await readJsonBody(req);
+        const { rows } = await query(
+          `UPDATE banners SET title=$1, subtitle=$2, badge=$3, cta_text=$4, cta_link=$5, image_url=$6, sort_order=$7, active=$8, updated_at=NOW() WHERE id=$9 RETURNING *`,
+          [body.title !== undefined ? sanitizeString(body.title, 120) : existing.title, body.subtitle !== undefined ? sanitizeString(body.subtitle, 260) : existing.subtitle, body.badge !== undefined ? sanitizeString(body.badge, 40).toUpperCase() : existing.badge, body.cta_text !== undefined ? sanitizeString(body.cta_text, 40) : existing.cta_text, body.cta_link !== undefined ? sanitizeString(body.cta_link, 160) : existing.cta_link, body.image_url !== undefined ? (sanitizeImageUrl(body.image_url) || existing.image_url) : existing.image_url, body.sort_order !== undefined ? toPositiveInt(body.sort_order, existing.sort_order) : existing.sort_order, body.active !== undefined ? Boolean(body.active) : Boolean(existing.active), id]
+        );
+        await logAudit(admin.email, 'UPDATE', 'banner', id, `Updated banner "${rows[0].title}"`);
+        broadcastEvent('storefront', 'banner_updated');
+        return sendJson(res, 200, { banner: { ...rows[0], id: Number(rows[0].id) } });
+      }
+      if (method === 'DELETE') {
+        await query('DELETE FROM banners WHERE id = $1', [id]);
+        await logAudit(admin.email, 'DELETE', 'banner', id, `Deleted banner "${existing.title}"`);
+        broadcastEvent('storefront', 'banner_updated');
+        return sendJson(res, 200, { message: 'Banner deleted' });
+      }
+    }
+
+    // Admin Customers & Subscribers
+    if (method === 'GET' && pathname === '/api/admin/customers') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const [cRes, sRes] = await Promise.all([
+        query(`
+          SELECT u.id, u.name, u.email, u.phone, u.created_at,
+            (SELECT COUNT(*)::int FROM orders o WHERE o.customer_id = u.id OR LOWER(o.email) = LOWER(u.email)) AS order_count,
+            (SELECT COALESCE(SUM(o.total), 0)::float FROM orders o WHERE (o.customer_id = u.id OR LOWER(o.email) = LOWER(u.email)) AND o.status != 'cancelled') AS total_spent
+          FROM users u WHERE u.role = 'customer' ORDER BY u.created_at DESC
+        `),
+        query('SELECT * FROM subscribers ORDER BY created_at DESC')
+      ]);
+      return sendJson(res, 200, { customers: cRes.rows, subscribers: sRes.rows });
+    }
+
+    // Admin Audit Logs
+    if (method === 'GET' && pathname === '/api/admin/audit-logs') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const { rows } = await query('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100');
+      return sendJson(res, 200, { logs: rows });
+    }
+
+    return sendError(res, 404, `Route not found: ${method} ${pathname}`);
+  } catch (err) {
+    console.error('[Q7 Backend Error]', err);
+    return sendError(res, 500, err.message || 'Internal server error');
+  }
+});
+
+server.listen(PORT, HOST, () => {
+  console.log(`✅ Q7 Brothers Backend API running at http://localhost:${PORT}`);
+  console.log(`   Cloud Database: Supabase PostgreSQL`);
+  console.log(`   Live SSE Stream: http://localhost:${PORT}/api/events`);
+});

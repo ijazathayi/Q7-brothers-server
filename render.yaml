@@ -1,0 +1,17 @@
+services:
+  - type: web
+    name: q7-brothers-server
+    runtime: node
+    plan: free
+    buildCommand: npm install
+    startCommand: node src/server-pg.js
+    healthCheckPath: /api/health
+    envVars:
+      - key: DB_MODE
+        value: supabase
+      - key: DATABASE_URL
+        sync: false
+      - key: SUPABASE_URL
+        sync: false
+      - key: SUPABASE_PUBLISHABLE_KEY
+        sync: false
