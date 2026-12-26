@@ -244,10 +244,17 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/health') {
-      return sendJson(res, 200, {
-        status: 'ok',
+      let dbStatus = 'connected';
+      try {
+        await query('SELECT 1');
+      } catch (dbErr) {
+        dbStatus = `error: ${dbErr.message}`;
+      }
+      return sendJson(res, dbStatus === 'connected' ? 200 : 500, {
+        status: dbStatus === 'connected' ? 'ok' : 'degraded',
         service: 'q7-brothers-backend',
         database: 'supabase-postgresql',
+        dbStatus,
         sseClients: getConnectedClientCount(),
         timestamp: new Date().toISOString()
       });
@@ -1092,8 +1099,21 @@ const server = http.createServer(async (req, res) => {
   }
 });
 
+const DAILY_PING_MS = 24 * 60 * 60 * 1000;
+
+async function runDailyKeepAlive() {
+  try {
+    await query('SELECT 1');
+    console.log(`[Keep-Alive] Supabase DB ping OK at ${new Date().toISOString()}`);
+  } catch (err) {
+    console.error(`[Keep-Alive] Supabase DB ping failed:`, err.message);
+  }
+}
+
 server.listen(PORT, HOST, () => {
   console.log(`✅ Q7 Brothers Backend API running at http://localhost:${PORT}`);
   console.log(`   Cloud Database: Supabase PostgreSQL`);
   console.log(`   Live SSE Stream: http://localhost:${PORT}/api/events`);
+  runDailyKeepAlive();
+  setInterval(runDailyKeepAlive, DAILY_PING_MS).unref();
 });
