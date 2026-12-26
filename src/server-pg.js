@@ -607,6 +607,35 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { orders });
     }
 
+    if (method === 'PUT' && pathname === '/api/account/profile') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const body = await readJsonBody(req);
+      const name = sanitizeString(body.name, 100);
+      const phone = sanitizeString(body.phone || '', 30);
+      if (!name) return sendError(res, 400, 'Name cannot be empty');
+      const { rows } = await query(
+        'UPDATE users SET name = $1, phone = $2 WHERE id = $3 RETURNING id, name, email, phone, role, created_at',
+        [name, phone, user.id]
+      );
+      return sendJson(res, 200, { user: { ...rows[0], id: Number(rows[0].id) }, message: 'Profile updated successfully' });
+    }
+
+    if (method === 'POST' && pathname === '/api/account/password') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const body = await readJsonBody(req);
+      const currentPassword = String(body.current_password || '');
+      const newPassword = String(body.new_password || '');
+      if (newPassword.length < 6) return sendError(res, 400, 'New password must be at least 6 characters');
+      const { rows } = await query('SELECT password_hash FROM users WHERE id = $1', [user.id]);
+      if (!rows[0] || !verifyPassword(currentPassword, rows[0].password_hash)) {
+        return sendError(res, 401, 'Current password is incorrect');
+      }
+      await query('UPDATE users SET password_hash = $1 WHERE id = $2', [hashPassword(newPassword), user.id]);
+      return sendJson(res, 200, { message: 'Password changed successfully' });
+    }
+
     // ==================== BACK-OFFICE ADMIN ENDPOINTS ====================
 
     if (method === 'GET' && pathname === '/api/admin/dashboard') {
