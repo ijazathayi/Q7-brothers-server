@@ -1,20 +1,16 @@
 -- Q7 Brothers E-Commerce — Supabase (PostgreSQL) Schema
 -- Run this in Supabase Dashboard -> SQL Editor -> New Query
 
+-- Accounts live in Supabase Auth (Authentication > Users). Email + password is the login method.
+-- public.users holds the profile. phone is the unique ID of a customer (format +<country><number>).
 CREATE TABLE IF NOT EXISTS users (
   id BIGSERIAL PRIMARY KEY,
+  auth_user_id UUID UNIQUE,
   name TEXT NOT NULL,
   email TEXT NOT NULL UNIQUE,
-  password_hash TEXT NOT NULL,
+  password_hash TEXT,
   phone TEXT DEFAULT '',
-  role TEXT NOT NULL DEFAULT 'customer' CHECK (role IN ('customer', 'admin')),
-  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
-);
-
-CREATE TABLE IF NOT EXISTS sessions (
-  token TEXT PRIMARY KEY,
-  user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
-  expires_at TIMESTAMPTZ NOT NULL,
+  role TEXT NOT NULL DEFAULT 'customer' CHECK (role IN ('customer', 'admin', 'developer', 'admin,developer')),
   created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
@@ -160,6 +156,17 @@ CREATE INDEX IF NOT EXISTS idx_products_active ON products(active);
 CREATE INDEX IF NOT EXISTS idx_orders_status ON orders(status);
 CREATE INDEX IF NOT EXISTS idx_orders_email ON orders(LOWER(email));
 CREATE INDEX IF NOT EXISTS idx_reviews_product ON reviews(product_id);
+
+-- Migration for existing databases (safe to run again). The backend also runs these on start.
+ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_user_id UUID UNIQUE;
+ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL;
+UPDATE users SET phone = regexp_replace(phone, '[^0-9+]', '', 'g')
+  WHERE phone IS NOT NULL AND phone <> '' AND phone ~ '[^0-9+]';
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email));
+CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_unique ON users (phone)
+  WHERE phone IS NOT NULL AND phone <> '';
+ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
+ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('customer', 'admin', 'developer', 'admin,developer'));
 
 -- Q7 Brothers E-Commerce — Supabase (PostgreSQL) Seed Data
 -- Run AFTER backend/supabase/schema.sql in Supabase Dashboard -> SQL Editor

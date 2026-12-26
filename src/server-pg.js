@@ -5,11 +5,21 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
 import { query, withTransaction, initPgDatabase, getAllSettings, serializeProduct, logAudit } from './db-pg.js';
-import { hashPassword, verifyPassword, generateToken, generateOrderNumber, parseAuthToken } from './auth.js';
+import { generateOrderNumber, parseAuthToken } from './auth.js';
+import {
+  authSignUp,
+  authSignIn,
+  authRefresh,
+  authGetUser,
+  authSignOut,
+  authUpdatePassword,
+  AuthError
+} from './supabase-auth.js';
 import { addEventClient, broadcastEvent, getConnectedClientCount } from './events.js';
 import {
   slugify,
   isValidEmail,
+  normalizePhone,
   toNumber,
   toPositiveInt,
   sanitizeString,
@@ -82,38 +92,68 @@ function readJsonBody(req, maxBytes = 10 * 1024 * 1024) {
   });
 }
 
-async function getAuthenticatedUser(req) {
-  const token = parseAuthToken(req);
-  if (!token) return null;
-  const { rows } = await query(
-    `SELECT u.id, u.name, u.email, u.phone, u.role, u.created_at, s.expires_at
-     FROM sessions s
-     JOIN users u ON u.id = s.user_id
-     WHERE s.token = $1`,
-    [token]
-  );
-  const row = rows[0];
-  if (!row) return null;
-  if (new Date(row.expires_at).getTime() < Date.now()) {
-    await query('DELETE FROM sessions WHERE token = $1', [token]);
-    return null;
-  }
+function publicUser(row) {
   return {
     id: Number(row.id),
     name: row.name,
     email: row.email,
     phone: row.phone,
     role: row.role,
-    created_at: row.created_at,
-    token
+    created_at: row.created_at
   };
 }
 
-async function createSession(userId, hours = 72) {
-  const token = generateToken();
-  const expiresAt = new Date(Date.now() + hours * 3600 * 1000).toISOString();
-  await query('INSERT INTO sessions (token, user_id, expires_at) VALUES ($1, $2, $3)', [token, userId, expiresAt]);
-  return { token, expiresAt };
+// Map a Supabase Auth user to its profile row in public.users.
+// Also creates the profile row for auth users that were added from the Supabase Dashboard.
+async function findOrCreateProfileForAuthUser(authUser, emailFallback = '') {
+  const authId = authUser.id;
+  const email = String(authUser.email || emailFallback || '').toLowerCase();
+
+  const { rows: byAuth } = await query('SELECT * FROM users WHERE auth_user_id = $1', [authId]);
+  if (byAuth[0]) return byAuth[0];
+
+  if (email) {
+    const { rows: byEmail } = await query('SELECT * FROM users WHERE LOWER(email) = $1', [email]);
+    if (byEmail[0]) {
+      const { rows: linked } = await query(
+        'UPDATE users SET auth_user_id = $1 WHERE id = $2 AND auth_user_id IS NULL RETURNING *',
+        [authId, byEmail[0].id]
+      );
+      return linked[0] || byEmail[0];
+    }
+  }
+
+  if (!email) return null;
+  const meta = authUser.user_metadata || {};
+  const name = sanitizeString(meta.name || email.split('@')[0] || 'Customer', 100) || 'Customer';
+  let phone = normalizePhone(meta.phone || '');
+  if (phone) {
+    const { rows: taken } = await query('SELECT id FROM users WHERE phone = $1', [phone]);
+    if (taken.length > 0) phone = '';
+  }
+  try {
+    const { rows } = await query(
+      `INSERT INTO users (auth_user_id, name, email, phone, role)
+       VALUES ($1, $2, $3, $4, 'customer')
+       RETURNING *`,
+      [authId, name, email, phone]
+    );
+    return rows[0];
+  } catch (err) {
+    if (err.code !== '23505') throw err;
+    const { rows } = await query('SELECT * FROM users WHERE LOWER(email) = $1', [email]);
+    return rows[0] || null;
+  }
+}
+
+async function getAuthenticatedUser(req) {
+  const token = parseAuthToken(req);
+  if (!token) return null;
+  const authUser = await authGetUser(token);
+  if (!authUser || !authUser.id) return null;
+  const row = await findOrCreateProfileForAuthUser(authUser);
+  if (!row) return null;
+  return { ...publicUser(row), token };
 }
 
 async function requireAuth(req, res) {
@@ -125,10 +165,17 @@ async function requireAuth(req, res) {
   return user;
 }
 
+function hasBackOfficeRole(role) {
+  return String(role || '')
+    .split(',')
+    .map(r => r.trim())
+    .some(r => r === 'admin' || r === 'developer');
+}
+
 async function requireAdmin(req, res) {
   const user = await requireAuth(req, res);
   if (!user) return null;
-  if (user.role !== 'admin') {
+  if (!hasBackOfficeRole(user.role)) {
     sendError(res, 403, 'Admin officer privileges required');
     return null;
   }
@@ -382,12 +429,14 @@ const server = http.createServer(async (req, res) => {
 
     const reviewMatch = pathname.match(/^\/api\/products\/(\d+)\/reviews$/);
     if (method === 'POST' && reviewMatch) {
+      const reviewer = await requireAuth(req, res);
+      if (!reviewer) return;
       const productId = Number(reviewMatch[1]);
       const { rows: pRows } = await query('SELECT id FROM products WHERE id = $1 AND active = TRUE', [productId]);
       if (pRows.length === 0) return sendError(res, 404, 'Product not found');
 
       const body = await readJsonBody(req);
-      const customerName = sanitizeString(body.customer_name, 80);
+      const customerName = sanitizeString(reviewer.name || body.customer_name, 80);
       const rating = Math.min(5, Math.max(1, Math.round(toNumber(body.rating, 5))));
       const title = sanitizeString(body.title, 120);
       const comment = sanitizeString(body.comment, 1000);
@@ -409,6 +458,8 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && pathname === '/api/coupons/validate') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
       const body = await readJsonBody(req);
       const code = sanitizeString(body.code, 40).toUpperCase();
       const subtotal = toNumber(body.subtotal, 0);
@@ -448,10 +499,12 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && pathname === '/api/orders') {
+      // Guests can browse and fill their bag, but only signed-in customers can place an order.
+      const user = await requireAuth(req, res);
+      if (!user) return;
       const body = await readJsonBody(req);
-      const user = await getAuthenticatedUser(req);
-      const customerName = sanitizeString(body.customer_name, 100);
-      const email = sanitizeString(body.email, 160).toLowerCase();
+      const customerName = sanitizeString(body.customer_name, 100) || user.name;
+      const email = user.email;
       const phone = sanitizeString(body.phone, 30);
       const address = sanitizeString(body.address, 300);
       const city = sanitizeString(body.city, 80);
@@ -504,7 +557,7 @@ const server = http.createServer(async (req, res) => {
             ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pending',$17)
             RETURNING *`,
             [
-              orderNumber, user ? user.id : null, customerName, email, phone,
+              orderNumber, user.id, customerName, email, phone,
               address, city, state, postalCode, paymentMethod,
               totals.subtotal, totals.discount, totals.shipping, totals.tax, totals.total,
               totals.appliedCoupon ? totals.appliedCoupon.code : '', notes
@@ -547,29 +600,68 @@ const server = http.createServer(async (req, res) => {
     }
 
     // ==================== AUTH ENDPOINTS ====================
+    // Supabase Auth handles email + password sign-in. The mobile number is a unique ID on the profile.
+    // No SMS provider is used, so the mobile number is not verified by SMS.
 
     if (method === 'POST' && pathname === '/api/auth/register') {
       const body = await readJsonBody(req);
       const name = sanitizeString(body.name, 100);
       const email = sanitizeString(body.email, 160).toLowerCase();
-      const phone = sanitizeString(body.phone || '', 30);
+      const phone = normalizePhone(body.phone);
       const password = String(body.password || '');
-      if (!name || !isValidEmail(email) || password.length < 6) {
-        return sendError(res, 400, 'Name, valid email, and password (min 6 chars) are required');
-      }
-      const { rows: dup } = await query('SELECT id FROM users WHERE LOWER(email) = $1', [email]);
-      if (dup.length > 0) return sendError(res, 409, 'An account with this email already exists');
 
-      const { rows } = await query(
-        `INSERT INTO users (name, email, password_hash, phone, role)
-         VALUES ($1, $2, $3, $4, 'customer')
-         RETURNING id, name, email, phone, role, created_at`,
-        [name, email, hashPassword(password), phone]
-      );
-      const user = rows[0];
-      const { token } = await createSession(user.id, 168);
+      if (!name || !isValidEmail(email)) {
+        return sendError(res, 400, 'Name and a valid email are required');
+      }
+      if (!phone) {
+        return sendError(res, 400, 'Enter a valid mobile number with country code (for example +91 98765 43210)');
+      }
+      if (password.length < 6) {
+        return sendError(res, 400, 'Password must be at least 6 characters');
+      }
+
+      const { rows: dupEmail } = await query('SELECT id FROM users WHERE LOWER(email) = $1', [email]);
+      if (dupEmail.length > 0) return sendError(res, 409, 'An account with this email already exists');
+      const { rows: dupPhone } = await query('SELECT id FROM users WHERE phone = $1', [phone]);
+      if (dupPhone.length > 0) return sendError(res, 409, 'This mobile number is already registered');
+
+      const { authUser, session } = await authSignUp({ email, password, name, phone });
+
+      let profile;
+      try {
+        const { rows } = await query(
+          `INSERT INTO users (auth_user_id, name, email, phone, role)
+           VALUES ($1, $2, $3, $4, 'customer')
+           RETURNING id, name, email, phone, role, created_at`,
+          [authUser.id, name, email, phone]
+        );
+        profile = rows[0];
+      } catch (err) {
+        if (err.code === '23505') {
+          const detail = String(err.detail || '');
+          return sendError(res, 409, detail.includes('phone') ? 'This mobile number is already registered' : 'An account with this email already exists');
+        }
+        throw err;
+      }
+
       broadcastEvent('customers', 'created');
-      return sendJson(res, 201, { token, user: { ...user, id: Number(user.id) } });
+      const user = publicUser(profile);
+
+      if (session) {
+        return sendJson(res, 201, {
+          token: session.access_token,
+          refresh_token: session.refresh_token,
+          expires_in: session.expires_in,
+          user,
+          email_confirmation_required: false
+        });
+      }
+      return sendJson(res, 201, {
+        token: null,
+        user,
+        email_confirmation_required: true,
+        message: 'Account created. Open the confirmation link sent to your email, then sign in.'
+      });
     }
 
     if (method === 'POST' && pathname === '/api/auth/login') {
@@ -578,29 +670,40 @@ const server = http.createServer(async (req, res) => {
       const password = String(body.password || '');
       if (!email || !password) return sendError(res, 400, 'Email and password are required');
 
-      const { rows } = await query('SELECT * FROM users WHERE LOWER(email) = $1', [email]);
-      const user = rows[0];
-      if (!user || !verifyPassword(password, user.password_hash)) {
-        return sendError(res, 401, 'Invalid email or password');
-      }
-      const { token } = await createSession(user.id, user.role === 'admin' ? 48 : 168);
+      const session = await authSignIn(email, password);
+      const profile = await findOrCreateProfileForAuthUser(session.user, email);
+      if (!profile) return sendError(res, 500, 'Could not load the user profile');
+
       return sendJson(res, 200, {
-        token,
-        user: { id: Number(user.id), name: user.name, email: user.email, phone: user.phone, role: user.role, created_at: user.created_at }
+        token: session.access_token,
+        refresh_token: session.refresh_token || '',
+        expires_in: session.expires_in || 3600,
+        user: publicUser(profile)
+      });
+    }
+
+    if (method === 'POST' && pathname === '/api/auth/refresh') {
+      const body = await readJsonBody(req);
+      const refreshToken = String(body.refresh_token || '').trim();
+      if (!refreshToken) return sendError(res, 400, 'Refresh token is required');
+      const session = await authRefresh(refreshToken);
+      return sendJson(res, 200, {
+        token: session.access_token,
+        refresh_token: session.refresh_token || '',
+        expires_in: session.expires_in || 3600
       });
     }
 
     if (method === 'POST' && pathname === '/api/auth/logout') {
       const token = parseAuthToken(req);
-      if (token) await query('DELETE FROM sessions WHERE token = $1', [token]);
+      if (token) await authSignOut(token);
       return sendJson(res, 200, { message: 'Logged out' });
     }
 
     if (method === 'GET' && pathname === '/api/auth/me') {
       const user = await requireAuth(req, res);
       if (!user) return;
-      const { token: _t, ...safeUser } = user;
-      return sendJson(res, 200, { user: safeUser });
+      return sendJson(res, 200, { user: publicUser(user) });
     }
 
     if (method === 'GET' && pathname === '/api/account/orders') {
@@ -619,13 +722,18 @@ const server = http.createServer(async (req, res) => {
       if (!user) return;
       const body = await readJsonBody(req);
       const name = sanitizeString(body.name, 100);
-      const phone = sanitizeString(body.phone || '', 30);
+      const phone = normalizePhone(body.phone !== undefined ? body.phone : user.phone);
       if (!name) return sendError(res, 400, 'Name cannot be empty');
+      if (!phone) {
+        return sendError(res, 400, 'Enter a valid mobile number with country code (for example +91 98765 43210)');
+      }
+      const { rows: dup } = await query('SELECT id FROM users WHERE phone = $1 AND id <> $2', [phone, user.id]);
+      if (dup.length > 0) return sendError(res, 409, 'This mobile number is already registered');
       const { rows } = await query(
         'UPDATE users SET name = $1, phone = $2 WHERE id = $3 RETURNING id, name, email, phone, role, created_at',
         [name, phone, user.id]
       );
-      return sendJson(res, 200, { user: { ...rows[0], id: Number(rows[0].id) }, message: 'Profile updated successfully' });
+      return sendJson(res, 200, { user: publicUser(rows[0]), message: 'Profile updated successfully' });
     }
 
     if (method === 'POST' && pathname === '/api/account/password') {
@@ -634,12 +742,18 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const currentPassword = String(body.current_password || '');
       const newPassword = String(body.new_password || '');
+      if (!currentPassword) return sendError(res, 400, 'Current password is required');
       if (newPassword.length < 6) return sendError(res, 400, 'New password must be at least 6 characters');
-      const { rows } = await query('SELECT password_hash FROM users WHERE id = $1', [user.id]);
-      if (!rows[0] || !verifyPassword(currentPassword, rows[0].password_hash)) {
-        return sendError(res, 401, 'Current password is incorrect');
+      try {
+        // Check the current password, then update it in Supabase Auth.
+        await authSignIn(user.email, currentPassword);
+      } catch (err) {
+        if (err instanceof AuthError && err.code === 'invalid_credentials') {
+          return sendError(res, 401, 'Current password is incorrect');
+        }
+        throw err;
       }
-      await query('UPDATE users SET password_hash = $1 WHERE id = $2', [hashPassword(newPassword), user.id]);
+      await authUpdatePassword(user.token, newPassword);
       return sendJson(res, 200, { message: 'Password changed successfully' });
     }
 
@@ -1094,6 +1208,9 @@ const server = http.createServer(async (req, res) => {
 
     return sendError(res, 404, `Route not found: ${method} ${pathname}`);
   } catch (err) {
+    if (err instanceof AuthError) {
+      return sendError(res, err.status || 400, err.message);
+    }
     console.error('[Q7 Backend Error]', err);
     return sendError(res, 500, err.message || 'Internal server error');
   }

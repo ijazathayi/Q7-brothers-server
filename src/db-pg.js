@@ -1,6 +1,6 @@
 import 'dotenv/config';
 import pg from 'pg';
-import { hashPassword } from './auth.js';
+import { isAuthConfigured } from './supabase-auth.js';
 
 const { Pool } = pg;
 
@@ -31,22 +31,26 @@ export async function withTransaction(fn) {
   }
 }
 
+// Supabase Auth owns passwords and sessions. public.users keeps the profile, with a unique mobile number.
+// No users are seeded. Create accounts with: npm run user:create -- ... (see backend/README.md).
+async function ensureAuthSchema() {
+  await query('ALTER TABLE users ADD COLUMN IF NOT EXISTS auth_user_id UUID UNIQUE');
+  await query('ALTER TABLE users ALTER COLUMN password_hash DROP NOT NULL');
+  await query(`
+    UPDATE users SET phone = regexp_replace(phone, '[^0-9+]', '', 'g')
+    WHERE phone IS NOT NULL AND phone <> '' AND phone ~ '[^0-9+]'
+  `);
+  await query('CREATE UNIQUE INDEX IF NOT EXISTS idx_users_email_lower ON users (LOWER(email))');
+  await query(`CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_unique ON users (phone) WHERE phone IS NOT NULL AND phone <> ''`);
+  // Roles: customer, admin, developer, or 'admin,developer' for both staff roles.
+  await query('ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check');
+  await query("ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('customer', 'admin', 'developer', 'admin,developer'))");
+}
+
 export async function initPgDatabase() {
-  // Ensure default admin & demo customer accounts exist in Supabase Postgres
-  const { rows: adminRows } = await query("SELECT COUNT(*)::int AS count FROM users WHERE role = 'admin'");
-  if (adminRows[0].count === 0) {
-    await query(
-      `INSERT INTO users (name, email, password_hash, phone, role)
-       VALUES ($1, $2, $3, $4, 'admin')
-       ON CONFLICT (email) DO NOTHING`,
-      ['Q7 Store Officer', 'admin@q7brothers.com', hashPassword('Q7Admin@2026'), '+91 98765 43210']
-    );
-    await query(
-      `INSERT INTO users (name, email, password_hash, phone, role)
-       VALUES ($1, $2, $3, $4, 'customer')
-       ON CONFLICT (email) DO NOTHING`,
-      ['Arjun Mehta', 'arjun@example.com', hashPassword('Customer@123'), '+91 91234 56789']
-    );
+  await ensureAuthSchema();
+  if (!isAuthConfigured()) {
+    console.warn('[Auth] SUPABASE_PUBLISHABLE_KEY is empty. Email login stays off until you add it to backend/.env.');
   }
 }
 

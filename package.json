@@ -7,7 +7,10 @@
   "scripts": {
     "start": "node src/server-pg.js",
     "start:sqlite": "node src/server.js",
-    "dev": "node --watch src/server-pg.js"
+    "dev": "node --watch src/server-pg.js",
+    "user:create": "node src/manage-users.js create",
+    "user:update": "node src/manage-users.js update",
+    "user:list": "node src/manage-users.js list"
   },
   "engines": {
     "node": ">=22.0.0"

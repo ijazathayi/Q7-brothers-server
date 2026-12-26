@@ -12,6 +12,19 @@ export function isValidEmail(email) {
   return /^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(String(email || '').trim());
 }
 
+// Mobile number is the unique ID of a customer. Store it in one format: +<country code><number>.
+// A 10-digit Indian mobile number (starting with 6-9) gets the +91 prefix automatically.
+export function normalizePhone(raw) {
+  let s = String(raw ?? '').trim().replace(/[\s\-().]/g, '');
+  if (!s) return '';
+  if (s.startsWith('00')) s = `+${s.slice(2)}`;
+  let digits = s.replace(/^\+/, '');
+  if (!/^\d+$/.test(digits)) return '';
+  if (digits.length === 10 && /^[6-9]/.test(digits)) digits = `91${digits}`;
+  if (digits.length < 10 || digits.length > 15) return '';
+  return `+${digits}`;
+}
+
 export function safeJsonParse(value, fallback) {
   if (value === null || value === undefined) return fallback;
   if (typeof value === 'object') return value;

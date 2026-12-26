@@ -188,19 +188,7 @@ export function initDatabase() {
 }
 
 function seedIfEmpty() {
-  const adminCount = db.prepare("SELECT COUNT(*) AS count FROM users WHERE role = 'admin'").get().count;
-  if (adminCount === 0) {
-    db.prepare(`
-      INSERT INTO users (name, email, password_hash, phone, role)
-      VALUES (?, ?, ?, ?, 'admin')
-    `).run('Q7 Store Officer', 'admin@q7brothers.com', hashPassword('Q7Admin@2026'), '+91 98765 43210');
-
-    db.prepare(`
-      INSERT INTO users (name, email, password_hash, phone, role)
-      VALUES (?, ?, ?, ?, 'customer')
-    `).run('Arjun Mehta', 'arjun@example.com', hashPassword('Customer@123'), '+91 91234 56789');
-  }
-
+  // No users are seeded. Create accounts through the sign-up page or the user command.
   const catCount = db.prepare('SELECT COUNT(*) AS count FROM categories').get().count;
   if (catCount === 0) {
     const insertCat = db.prepare(`
@@ -483,48 +471,6 @@ function seedIfEmpty() {
     }
   }
 
-  const orderCount = db.prepare('SELECT COUNT(*) AS count FROM orders').get().count;
-  if (orderCount === 0) {
-    const arjun = db.prepare("SELECT id FROM users WHERE email = 'arjun@example.com'").get();
-    const tee = db.prepare("SELECT * FROM products WHERE sku = 'Q7-TS-001'").get();
-    const jersey = db.prepare("SELECT * FROM products WHERE sku = 'Q7-JR-002'").get();
-    if (tee && jersey) {
-      const subtotal = tee.price + jersey.price;
-      const orderRes = db.prepare(`
-        INSERT INTO orders (
-          order_number, customer_id, customer_name, email, phone,
-          address, city, state, postal_code, payment_method,
-          subtotal, discount, shipping, tax, total, coupon_code, status, notes
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).run(
-        'Q7-100245',
-        arjun ? arjun.id : null,
-        'Arjun Mehta',
-        'arjun@example.com',
-        '+91 91234 56789',
-        '42 Indiranagar 100ft Road',
-        'Bengaluru',
-        'Karnataka',
-        '560038',
-        'UPI',
-        subtotal,
-        0,
-        0,
-        0,
-        subtotal,
-        '',
-        'shipped',
-        'Please call before delivery'
-      );
-
-      const insItem = db.prepare(`
-        INSERT INTO order_items (order_id, product_id, product_name, sku, size, color, qty, unit_price, line_total, image_url)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `);
-      insItem.run(orderRes.lastInsertRowid, tee.id, tee.name, tee.sku, 'L', 'Obsidian Black', 1, tee.price, tee.price, tee.image_url);
-      insItem.run(orderRes.lastInsertRowid, jersey.id, jersey.name, jersey.sku, 'L', 'Black / White / Gold', 1, jersey.price, jersey.price, jersey.image_url);
-    }
-  }
 }
 
 export function logAudit(adminEmail, action, entity, entityId = '', details = '') {
