@@ -39,6 +39,87 @@ fs.mkdirSync(UPLOADS_DIR, { recursive: true });
 
 const PORT = Number(process.env.PORT || 4000);
 const HOST = process.env.HOST || '0.0.0.0';
+const MAX_JSON_BYTES = 2 * 1024 * 1024;
+const MAX_SSE_CLIENTS = 500;
+
+// Browser origins allowed to call the API. Add more with ALLOWED_ORIGINS (comma-separated).
+const DEFAULT_ALLOWED_ORIGINS = [
+  'https://q7-brothers.vercel.app',
+  'https://q7-brothers-backoffice.vercel.app'
+];
+const ALLOWED_ORIGINS = new Set(
+  [...DEFAULT_ALLOWED_ORIGINS, ...String(process.env.ALLOWED_ORIGINS || '').split(',')]
+    .map(s => s.trim().replace(/\/+$/, ''))
+    .filter(Boolean)
+);
+
+function isAllowedOrigin(origin) {
+  if (!origin) return false;
+  if (ALLOWED_ORIGINS.has(origin)) return true;
+  try {
+    const u = new URL(origin);
+    if (u.protocol === 'http:' && ['localhost', '127.0.0.1', '::1', '[::1]'].includes(u.hostname)) return true;
+  } catch { /* ignore bad origin */ }
+  return false;
+}
+
+// Only these settings keys are readable from the public storefront. Other keys stay admin-only.
+const PUBLIC_SETTING_KEYS = new Set([
+  'brand_name', 'brand_short', 'tagline', 'sub_tagline',
+  'announcement_enabled', 'announcement_text',
+  'currency_symbol', 'currency_code', 'free_shipping_threshold', 'shipping_fee', 'tax_rate',
+  'contact_email', 'contact_phone', 'contact_address',
+  'instagram_handle', 'instagram_url',
+  'about_heading', 'about_text', 'footer_text', 'maintenance_mode', 'usp_items',
+  'owner_name', 'owner_title', 'owner_bio', 'owner_image'
+]);
+
+function publicSettings(all) {
+  const out = {};
+  for (const key of Object.keys(all || {})) {
+    if (PUBLIC_SETTING_KEYS.has(key)) out[key] = all[key];
+  }
+  return out;
+}
+
+// Simple in-memory rate limiter (client IP + bucket). Good for one server instance.
+const rateBuckets = new Map();
+
+function getClientIp(req) {
+  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+  return forwarded || req.socket?.remoteAddress || 'unknown';
+}
+
+function rateLimit(req, res, bucket, max, windowMs) {
+  const now = Date.now();
+  const key = `${bucket}:${getClientIp(req)}`;
+  let entry = rateBuckets.get(key);
+  if (!entry || entry.resetAt <= now) {
+    entry = { count: 0, resetAt: now + windowMs };
+    rateBuckets.set(key, entry);
+  }
+  entry.count += 1;
+  if (rateBuckets.size > 10000) {
+    for (const [k, v] of rateBuckets) {
+      if (v.resetAt <= now) rateBuckets.delete(k);
+    }
+  }
+  if (entry.count > max) {
+    res.setHeader('Retry-After', String(Math.max(1, Math.ceil((entry.resetAt - now) / 1000))));
+    sendError(res, 429, 'Too many requests. Wait a minute and try again.');
+    return false;
+  }
+  return true;
+}
+
+// Uploaded files must be real images. Check the first bytes and pick the extension from them.
+function imageExtFromBuffer(buffer) {
+  if (buffer.length >= 8 && buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47) return '.png';
+  if (buffer.length >= 3 && buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return '.jpg';
+  if (buffer.length >= 6 && buffer.subarray(0, 4).toString('ascii') === 'GIF8') return '.gif';
+  if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return '.webp';
+  return '';
+}
 
 await initPgDatabase();
 
@@ -51,15 +132,27 @@ const MIME_TYPES = {
   '.svg': 'image/svg+xml'
 };
 
-function setCorsHeaders(res) {
-  res.setHeader('Access-Control-Allow-Origin', '*');
+function setSecurityHeaders(res) {
+  res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'no-referrer');
+  res.setHeader('X-Frame-Options', 'DENY');
+}
+
+// Allow only the live storefront, the live Back Office, and local dev origins.
+function setCorsHeaders(req, res) {
+  setSecurityHeaders(res);
+  res.setHeader('Vary', 'Origin');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Access-Control-Max-Age', '86400');
+  const origin = String(req.headers.origin || '').trim();
+  if (origin && isAllowedOrigin(origin)) {
+    res.setHeader('Access-Control-Allow-Origin', origin);
+  }
 }
 
 function sendJson(res, status, data) {
-  setCorsHeaders(res);
+  setSecurityHeaders(res);
   const body = JSON.stringify(data);
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
@@ -72,7 +165,7 @@ function sendError(res, status, message, extra = {}) {
   sendJson(res, status, { error: message, ...extra });
 }
 
-function readJsonBody(req, maxBytes = 10 * 1024 * 1024) {
+function readJsonBody(req, maxBytes = MAX_JSON_BYTES) {
   return new Promise((resolve, reject) => {
     const chunks = [];
     let total = 0;
@@ -231,7 +324,7 @@ async function countOtherDevelopers(excludeId) {
   return rows.filter(r => hasRole(r.role, 'developer')).length;
 }
 
-function serveUpload(res, filename, isHead = false) {
+function serveUpload(req, res, filename, isHead = false) {
   const safeName = path.basename(filename);
   const filePath = path.join(UPLOADS_DIR, safeName);
   if (!filePath.startsWith(UPLOADS_DIR) || !fs.existsSync(filePath)) {
@@ -241,10 +334,11 @@ function serveUpload(res, filename, isHead = false) {
   const ext = path.extname(safeName).toLowerCase();
   const contentType = MIME_TYPES[ext] || 'application/octet-stream';
   const stat = fs.statSync(filePath);
-  setCorsHeaders(res);
+  setCorsHeaders(req, res);
   res.writeHead(200, {
     'Content-Type': contentType,
     'Content-Length': stat.size,
+    'X-Content-Type-Options': 'nosniff',
     'Cache-Control': 'public, max-age=300'
   });
   if (isHead) {
@@ -269,7 +363,7 @@ async function computeOrderTotals(client, items, couponCode, settings) {
   let appliedCoupon = null;
 
   if (couponCode) {
-    const { rows } = await client.query('SELECT * FROM coupons WHERE UPPER(code) = UPPER($1)', [couponCode.trim()]);
+    const { rows } = await client.query('SELECT * FROM coupons WHERE UPPER(code) = UPPER($1) FOR UPDATE', [couponCode.trim()]);
     const c = rows[0];
     if (c && c.active) {
       const notExpired = !c.expires_at || new Date(c.expires_at).getTime() + 86400000 >= Date.now();
@@ -326,40 +420,50 @@ const server = http.createServer(async (req, res) => {
     const urlObj = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
     const pathname = urlObj.pathname;
     const method = req.method || 'GET';
+    const origin = String(req.headers.origin || '').trim();
+    const originAllowed = !origin || isAllowedOrigin(origin);
+
+    setCorsHeaders(req, res);
+
+    // Block cross-site state-changing requests from unknown websites.
+    if (method !== 'GET' && method !== 'HEAD' && method !== 'OPTIONS' && !originAllowed) {
+      return sendError(res, 403, 'Origin not allowed');
+    }
 
     if (method === 'OPTIONS') {
-      setCorsHeaders(res);
       res.writeHead(204);
       res.end();
       return;
     }
 
     if ((method === 'GET' || method === 'HEAD') && pathname.startsWith('/uploads/')) {
-      serveUpload(res, pathname.slice('/uploads/'.length), method === 'HEAD');
+      serveUpload(req, res, pathname.slice('/uploads/'.length), method === 'HEAD');
       return;
     }
 
     if (method === 'GET' && pathname === '/api/health') {
-      let dbStatus = 'connected';
+      let dbOk = true;
       try {
         await query('SELECT 1');
       } catch (dbErr) {
-        dbStatus = `error: ${dbErr.message}`;
+        dbOk = false;
+        console.error('[Health] DB check failed:', dbErr.message);
       }
-      return sendJson(res, dbStatus === 'connected' ? 200 : 500, {
-        status: dbStatus === 'connected' ? 'ok' : 'degraded',
-        service: 'q7-brothers-backend',
-        database: 'supabase-postgresql',
-        dbStatus,
-        sseClients: getConnectedClientCount(),
-        timestamp: new Date().toISOString()
+      return sendJson(res, dbOk ? 200 : 503, {
+        status: dbOk ? 'ok' : 'degraded',
+        service: 'q7-brothers-backend'
       });
     }
 
     if (method === 'GET' && pathname === '/api/events') {
-      addEventClient(res);
+      if (getConnectedClientCount() >= MAX_SSE_CLIENTS) {
+        return sendError(res, 503, 'Too many live connections. Try again in a moment.');
+      }
+      addEventClient(res, origin && originAllowed ? origin : '');
       return;
     }
+
+    if (pathname.startsWith('/api/') && !rateLimit(req, res, 'global', 600, 60 * 1000)) return;
 
     // ==================== PUBLIC STOREFRONT ENDPOINTS ====================
 
@@ -382,7 +486,7 @@ const server = http.createServer(async (req, res) => {
         `)
       ]);
       return sendJson(res, 200, {
-        settings,
+        settings: publicSettings(settings),
         categories: catRes.rows.map(c => ({ ...c, id: Number(c.id) })),
         banners: banRes.rows.map(b => ({ ...b, id: Number(b.id) })),
         promotions: coupRes.rows.map(c => ({ ...c, value: Number(c.value), min_order: Number(c.min_order) }))
@@ -480,6 +584,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && reviewMatch) {
       const reviewer = await requireAuth(req, res);
       if (!reviewer) return;
+      if (!rateLimit(req, res, 'review', 10, 10 * 60 * 1000)) return;
       const productId = Number(reviewMatch[1]);
       const { rows: pRows } = await query('SELECT id FROM products WHERE id = $1 AND active = TRUE', [productId]);
       if (pRows.length === 0) return sendError(res, 404, 'Product not found');
@@ -509,6 +614,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/coupons/validate') {
       const user = await requireAuth(req, res);
       if (!user) return;
+      if (!rateLimit(req, res, 'coupon_check', 40, 60 * 1000)) return;
       const body = await readJsonBody(req);
       const code = sanitizeString(body.code, 40).toUpperCase();
       const subtotal = toNumber(body.subtotal, 0);
@@ -539,6 +645,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && pathname === '/api/subscribers') {
+      if (!rateLimit(req, res, 'subscribe', 10, 10 * 60 * 1000)) return;
       const body = await readJsonBody(req);
       const email = sanitizeString(body.email, 160).toLowerCase();
       if (!isValidEmail(email)) return sendError(res, 400, 'Please enter a valid email address');
@@ -551,6 +658,7 @@ const server = http.createServer(async (req, res) => {
       // Guests can browse and fill their bag, but only signed-in customers can place an order.
       const user = await requireAuth(req, res);
       if (!user) return;
+      if (!rateLimit(req, res, 'order', 20, 10 * 60 * 1000)) return;
       const body = await readJsonBody(req);
       const customerName = sanitizeString(body.customer_name, 100) || user.name;
       const email = user.email;
@@ -580,8 +688,16 @@ const server = http.createServer(async (req, res) => {
             const qty = Math.max(1, toPositiveInt(item.qty, 1));
             const { rows: pRows } = await client.query('SELECT * FROM products WHERE id = $1 AND active = TRUE FOR UPDATE', [prodId]);
             const prod = pRows[0];
-            if (!prod) throw new Error(`Product ID ${prodId} is no longer available`);
-            if (prod.stock_qty < qty) throw new Error(`Only ${prod.stock_qty} unit(s) left in stock for "${prod.name}"`);
+            if (!prod) {
+              const err = new Error(`Product ID ${prodId} is no longer available`);
+              err.expose = true;
+              throw err;
+            }
+            if (prod.stock_qty < qty) {
+              const err = new Error(`Only ${prod.stock_qty} unit(s) left in stock for "${prod.name}"`);
+              err.expose = true;
+              throw err;
+            }
             verifiedItems.push({
               product_id: Number(prod.id),
               product_name: prod.name,
@@ -630,7 +746,9 @@ const server = http.createServer(async (req, res) => {
           return orderRow;
         });
       } catch (txErr) {
-        return sendError(res, 400, txErr.message || 'Unable to place order');
+        if (txErr && txErr.expose) return sendError(res, 400, txErr.message);
+        console.error('[Order] Failed:', txErr);
+        return sendError(res, 500, 'Unable to place order. Please try again.');
       }
 
       const fullOrder = await getOrderWithItems(createdOrder);
@@ -640,6 +758,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/orders/track') {
+      if (!rateLimit(req, res, 'track', 20, 5 * 60 * 1000)) return;
       const orderNumber = (urlObj.searchParams.get('order_number') || '').trim().toUpperCase();
       const email = (urlObj.searchParams.get('email') || '').trim().toLowerCase();
       if (!orderNumber || !email) return sendError(res, 400, 'Order number and email are required');
@@ -653,6 +772,7 @@ const server = http.createServer(async (req, res) => {
     // No SMS provider is used, so the mobile number is not verified by SMS.
 
     if (method === 'POST' && pathname === '/api/auth/register') {
+      if (!rateLimit(req, res, 'register', 10, 10 * 60 * 1000)) return;
       const body = await readJsonBody(req);
       const name = sanitizeString(body.name, 100);
       const email = sanitizeString(body.email, 160).toLowerCase();
@@ -714,6 +834,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && pathname === '/api/auth/login') {
+      if (!rateLimit(req, res, 'login', 20, 5 * 60 * 1000)) return;
       const body = await readJsonBody(req);
       const email = sanitizeString(body.email, 160).toLowerCase();
       const password = String(body.password || '');
@@ -732,6 +853,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'POST' && pathname === '/api/auth/refresh') {
+      if (!rateLimit(req, res, 'refresh', 60, 5 * 60 * 1000)) return;
       const body = await readJsonBody(req);
       const refreshToken = String(body.refresh_token || '').trim();
       if (!refreshToken) return sendError(res, 400, 'Refresh token is required');
@@ -788,6 +910,7 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/account/password') {
       const user = await requireAuth(req, res);
       if (!user) return;
+      if (!rateLimit(req, res, 'password', 10, 10 * 60 * 1000)) return;
       const body = await readJsonBody(req);
       const currentPassword = String(body.current_password || '');
       const newPassword = String(body.new_password || '');
@@ -862,14 +985,16 @@ const server = http.createServer(async (req, res) => {
     if (method === 'POST' && pathname === '/api/admin/upload') {
       const admin = await requireAdmin(req, res);
       if (!admin) return;
+      if (!rateLimit(req, res, 'upload', 60, 5 * 60 * 1000)) return;
       const body = await readJsonBody(req, 12 * 1024 * 1024);
       const dataUrl = String(body.dataUrl || '');
       const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/);
       if (!match) return sendError(res, 400, 'Invalid image format. Allowed: PNG, JPG, WEBP, GIF.');
-      const extMap = { png: '.png', jpeg: '.jpg', jpg: '.jpg', webp: '.webp', gif: '.gif' };
-      const filename = `q7-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${extMap[match[1]]}`;
       const buffer = Buffer.from(match[2], 'base64');
       if (buffer.length > 6 * 1024 * 1024) return sendError(res, 400, 'Image exceeds 6MB limit');
+      const detectedExt = imageExtFromBuffer(buffer);
+      if (!detectedExt) return sendError(res, 400, 'This file is not a valid image.');
+      const filename = `q7-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${detectedExt}`;
       fs.writeFileSync(path.join(UPLOADS_DIR, filename), buffer);
       await logAudit(admin.email, 'UPLOAD', 'media', filename, `Uploaded ${filename}`);
       return sendJson(res, 201, { url: `/uploads/${filename}`, filename });
@@ -1166,7 +1291,7 @@ const server = http.createServer(async (req, res) => {
       await withTransaction(async (client) => {
         for (const [k, v] of Object.entries(updates)) {
           const cleanKey = sanitizeString(k, 60);
-          if (!cleanKey) continue;
+          if (!cleanKey || !/^[a-z0-9_]+$/i.test(cleanKey)) continue;
           await client.query(
             `INSERT INTO storefront_settings (key, value_json, updated_at)
              VALUES ($1, $2::jsonb, NOW())
@@ -1454,13 +1579,19 @@ const server = http.createServer(async (req, res) => {
       }
     }
 
-    return sendError(res, 404, `Route not found: ${method} ${pathname}`);
+    return sendError(res, 404, 'Route not found');
   } catch (err) {
     if (err instanceof AuthError) {
       return sendError(res, err.status || 400, err.message);
     }
+    if (err && err.message === 'Request payload too large') {
+      return sendError(res, 413, 'Request is too large');
+    }
+    if (err && err.message === 'Invalid JSON payload') {
+      return sendError(res, 400, 'Invalid JSON payload');
+    }
     console.error('[Q7 Backend Error]', err);
-    return sendError(res, 500, err.message || 'Internal server error');
+    return sendError(res, 500, 'Internal server error');
   }
 });
 

@@ -10,6 +10,14 @@ Copy `.env.example` to `.env` (never commit `.env`):
 - `SUPABASE_URL` — Supabase project URL
 - `SUPABASE_PUBLISHABLE_KEY` — Supabase publishable key (`sb_publishable_...`). Required for email login.
 - `SUPABASE_SERVICE_ROLE_KEY` — Server-only secret key (`sb_secret_...`). Needed to create admin/developer accounts with the user command and to change email or password.
+- `ALLOWED_ORIGINS` — optional comma-separated list of extra browser origins allowed to call the API. The live storefront, the live Back Office, and localhost are allowed by default.
+
+## Security
+- Only allowed origins get CORS headers. Other origins get `403` on sign-in, sign-up and other data changes.
+- Rate limits protect sign-in, sign-up, password change, order tracking, coupons, reviews, uploads and newsletter sign-up.
+- Admin and developer routes need a valid sign-in token and the matching role. Every check reads the role from the database.
+- Public storefront settings use an allowlist. Other database keys stay admin-only.
+- Uploads must be real image files (PNG, JPG, GIF, WEBP) up to 6 MB. Error responses do not show database details.
 
 ## Authentication
 Login uses Supabase Auth with email and password. Enable it in Supabase Dashboard -> Authentication -> Sign In / Providers -> Email.

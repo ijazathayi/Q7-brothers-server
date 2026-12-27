@@ -5,14 +5,19 @@
 
 const clients = new Set();
 
-export function addEventClient(res) {
-  res.writeHead(200, {
+export function addEventClient(res, origin = '') {
+  const headers = {
     'Content-Type': 'text/event-stream',
     'Cache-Control': 'no-cache, no-transform',
     'Connection': 'keep-alive',
-    'Access-Control-Allow-Origin': '*',
+    'X-Content-Type-Options': 'nosniff',
     'X-Accel-Buffering': 'no'
-  });
+  };
+  if (origin) {
+    headers['Access-Control-Allow-Origin'] = origin;
+    headers.Vary = 'Origin';
+  }
+  res.writeHead(200, headers);
 
   res.write(`data: ${JSON.stringify({ type: 'connected', ts: Date.now() })}\n\n`);
   clients.add(res);
