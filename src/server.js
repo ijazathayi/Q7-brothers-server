@@ -493,24 +493,41 @@ const server = http.createServer(async (req, res) => {
         for (const item of rawItems) {
           const prodId = Number(item.product_id);
           const qty = Math.max(1, toPositiveInt(item.qty, 1));
-          const prod = db.prepare('SELECT * FROM products WHERE id = ? AND active = 1').get(prodId);
-          if (!prod) {
-            throw new Error(`Product ID ${prodId} is no longer available`);
+          if (prodId > 0) {
+            const prod = db.prepare('SELECT * FROM products WHERE id = ? AND active = 1').get(prodId);
+            if (!prod) {
+              throw new Error(`Product ID ${prodId} is no longer available`);
+            }
+            if (prod.stock_qty < qty) {
+              throw new Error(`Only ${prod.stock_qty} unit(s) left in stock for "${prod.name}"`);
+            }
+            verifiedItems.push({
+              product_id: prod.id,
+              product_name: prod.name,
+              sku: prod.sku,
+              size: sanitizeString(item.size || 'M', 16),
+              color: sanitizeString(item.color || '', 50),
+              qty,
+              unit_price: Number(prod.price),
+              line_total: Math.round(Number(prod.price) * qty * 100) / 100,
+              image_url: prod.image_url || '/uploads/q7-brothers.png'
+            });
+          } else {
+            // Custom design item (no stock tracking).
+            const customName = sanitizeString(item.product_name || 'Custom T-Shirt', 120) || 'Custom T-Shirt';
+            const unitPrice = Math.max(0, toNumber(item.unit_price, 0));
+            verifiedItems.push({
+              product_id: null,
+              product_name: customName,
+              sku: sanitizeString(item.sku || 'CUSTOM', 40) || 'CUSTOM',
+              size: sanitizeString(item.size || 'M', 16),
+              color: sanitizeString(item.color || 'Custom Design', 50),
+              qty,
+              unit_price: unitPrice,
+              line_total: Math.round(unitPrice * qty * 100) / 100,
+              image_url: sanitizeString(item.image_url || '', 500) || '/uploads/q7-logo.png'
+            });
           }
-          if (prod.stock_qty < qty) {
-            throw new Error(`Only ${prod.stock_qty} unit(s) left in stock for "${prod.name}"`);
-          }
-          verifiedItems.push({
-            product_id: prod.id,
-            product_name: prod.name,
-            sku: prod.sku,
-            size: sanitizeString(item.size || 'M', 16),
-            color: sanitizeString(item.color || '', 50),
-            qty,
-            unit_price: Number(prod.price),
-            line_total: Math.round(Number(prod.price) * qty * 100) / 100,
-            image_url: prod.image_url || '/uploads/q7-brothers.png'
-          });
         }
 
         const totals = computeOrderTotals(verifiedItems, couponCode, settings);
@@ -551,7 +568,9 @@ const server = http.createServer(async (req, res) => {
 
         for (const vi of verifiedItems) {
           insItem.run(orderId, vi.product_id, vi.product_name, vi.sku, vi.size, vi.color, vi.qty, vi.unit_price, vi.line_total, vi.image_url);
-          decStock.run(vi.qty, vi.product_id);
+          if (vi.product_id) {
+            decStock.run(vi.qty, vi.product_id);
+          }
         }
 
         if (totals.appliedCoupon) {
@@ -1019,7 +1038,51 @@ const server = http.createServer(async (req, res) => {
         return sendError(res, 400, `Invalid status. Allowed: ${ALLOWED_ORDER_STATUSES.join(', ')}`);
       }
 
-      db.prepare("UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, id);
+      // Restore or consume stock when an order is cancelled / un-cancelled.
+      if (status === 'cancelled' && order.status !== 'cancelled') {
+        const items = db.prepare('SELECT product_id, qty FROM order_items WHERE order_id = ?').all(id);
+        db.exec('BEGIN IMMEDIATE TRANSACTION');
+        try {
+          for (const it of items) {
+            if (it.product_id) {
+              db.prepare("UPDATE products SET stock_qty = stock_qty + ?, updated_at = datetime('now') WHERE id = ?").run(it.qty, it.product_id);
+            }
+          }
+          if (order.coupon_code) {
+            db.prepare("UPDATE coupons SET used_count = CASE WHEN used_count > 0 THEN used_count - 1 ELSE 0 END WHERE UPPER(code) = UPPER(?)").run(order.coupon_code);
+          }
+          db.prepare("UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, id);
+          db.exec('COMMIT');
+        } catch (e) {
+          try { db.exec('ROLLBACK'); } catch (_) {}
+          throw e;
+        }
+      } else if (status !== 'cancelled' && order.status === 'cancelled') {
+        // Re-consume stock only if enough is available.
+        const items = db.prepare('SELECT product_id, qty FROM order_items WHERE order_id = ?').all(id);
+        db.exec('BEGIN IMMEDIATE TRANSACTION');
+        try {
+          for (const it of items) {
+            if (it.product_id) {
+              const prod = db.prepare('SELECT stock_qty FROM products WHERE id = ?').get(it.product_id);
+              if (!prod || prod.stock_qty < it.qty) {
+                throw new Error('Not enough stock to un-cancel this order');
+              }
+              db.prepare("UPDATE products SET stock_qty = stock_qty - ?, updated_at = datetime('now') WHERE id = ?").run(it.qty, it.product_id);
+            }
+          }
+          if (order.coupon_code) {
+            db.prepare('UPDATE coupons SET used_count = used_count + 1 WHERE UPPER(code) = UPPER(?)').run(order.coupon_code);
+          }
+          db.prepare("UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, id);
+          db.exec('COMMIT');
+        } catch (e) {
+          try { db.exec('ROLLBACK'); } catch (_) {}
+          return sendError(res, 400, e && e.message ? e.message : 'Unable to un-cancel order');
+        }
+      } else {
+        db.prepare("UPDATE orders SET status = ?, updated_at = datetime('now') WHERE id = ?").run(status, id);
+      }
       const updated = getOrderWithItems(db.prepare('SELECT * FROM orders WHERE id = ?').get(id));
       logAudit(admin.email, 'UPDATE_STATUS', 'order', order.order_number, `${order.status} → ${status}`);
       broadcastEvent('orders', 'status_updated', { orderId: id, orderNumber: order.order_number, status });
