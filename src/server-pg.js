@@ -30,7 +30,8 @@ import {
   toPositiveInt,
   sanitizeString,
   sanitizeImageUrl,
-  ALLOWED_ORDER_STATUSES
+  ALLOWED_ORDER_STATUSES,
+  safeJsonParse
 } from './validators.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -686,29 +687,46 @@ const server = http.createServer(async (req, res) => {
           for (const item of rawItems) {
             const prodId = Number(item.product_id);
             const qty = Math.max(1, toPositiveInt(item.qty, 1));
-            const { rows: pRows } = await client.query('SELECT * FROM products WHERE id = $1 AND active = TRUE FOR UPDATE', [prodId]);
-            const prod = pRows[0];
-            if (!prod) {
-              const err = new Error(`Product ID ${prodId} is no longer available`);
-              err.expose = true;
-              throw err;
+            if (prodId > 0) {
+              const { rows: pRows } = await client.query('SELECT * FROM products WHERE id = $1 AND active = TRUE FOR UPDATE', [prodId]);
+              const prod = pRows[0];
+              if (!prod) {
+                const err = new Error(`Product ID ${prodId} is no longer available`);
+                err.expose = true;
+                throw err;
+              }
+              if (prod.stock_qty < qty) {
+                const err = new Error(`Only ${prod.stock_qty} unit(s) left in stock for "${prod.name}"`);
+                err.expose = true;
+                throw err;
+              }
+              verifiedItems.push({
+                product_id: Number(prod.id),
+                product_name: prod.name,
+                sku: prod.sku,
+                size: sanitizeString(item.size || 'M', 16),
+                color: sanitizeString(item.color || '', 50),
+                qty,
+                unit_price: Number(prod.price),
+                line_total: Math.round(Number(prod.price) * qty * 100) / 100,
+                image_url: prod.image_url || '/uploads/q7-logo.png'
+              });
+            } else {
+              // Custom design item (no stock tracking).
+              const customName = sanitizeString(item.product_name || 'Custom T-Shirt', 120) || 'Custom T-Shirt';
+              const unitPrice = Math.max(0, toNumber(item.unit_price, 0));
+              verifiedItems.push({
+                product_id: null,
+                product_name: customName,
+                sku: sanitizeString(item.sku || 'CUSTOM', 40) || 'CUSTOM',
+                size: sanitizeString(item.size || 'M', 16),
+                color: sanitizeString(item.color || 'Custom Design', 50),
+                qty,
+                unit_price: unitPrice,
+                line_total: Math.round(unitPrice * qty * 100) / 100,
+                image_url: sanitizeString(item.image_url || '', 500) || '/uploads/q7-logo.png'
+              });
             }
-            if (prod.stock_qty < qty) {
-              const err = new Error(`Only ${prod.stock_qty} unit(s) left in stock for "${prod.name}"`);
-              err.expose = true;
-              throw err;
-            }
-            verifiedItems.push({
-              product_id: Number(prod.id),
-              product_name: prod.name,
-              sku: prod.sku,
-              size: sanitizeString(item.size || 'M', 16),
-              color: sanitizeString(item.color || '', 50),
-              qty,
-              unit_price: Number(prod.price),
-              line_total: Math.round(Number(prod.price) * qty * 100) / 100,
-              image_url: prod.image_url || '/uploads/q7-logo.png'
-            });
           }
 
           const totals = await computeOrderTotals(client, verifiedItems, couponCode, settings);
@@ -736,7 +754,9 @@ const server = http.createServer(async (req, res) => {
                VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10)`,
               [orderRow.id, vi.product_id, vi.product_name, vi.sku, vi.size, vi.color, vi.qty, vi.unit_price, vi.line_total, vi.image_url]
             );
-            await client.query('UPDATE products SET stock_qty = stock_qty - $1, updated_at = NOW() WHERE id = $2', [vi.qty, vi.product_id]);
+            if (vi.product_id) {
+              await client.query('UPDATE products SET stock_qty = stock_qty - $1, updated_at = NOW() WHERE id = $2', [vi.qty, vi.product_id]);
+            }
           }
 
           if (totals.appliedCoupon) {
@@ -1000,6 +1020,107 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 201, { url: `/uploads/${filename}`, filename });
     }
 
+    // Custom T-shirt designs saved from the storefront editor
+    if (method === 'GET' && pathname === '/api/admin/custom-designs') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const { rows } = await query(`
+        SELECT id, name, customer_id, customer_email, image_front_url, image_back_url,
+               metadata, raw_images, notes, status, created_at, updated_at
+        FROM custom_designs ORDER BY created_at DESC, id DESC
+      `);
+      return sendJson(res, 200, { designs: rows.map(r => ({
+        id: Number(r.id),
+        name: r.name || '',
+        customer_id: r.customer_id ? Number(r.customer_id) : null,
+        customer_email: r.customer_email || '',
+        image_front_url: r.image_front_url || '',
+        image_back_url: r.image_back_url || '',
+        metadata: (typeof r.metadata === 'string') ? safeJsonParse(r.metadata, {}) : (r.metadata || {}),
+        raw_images: Array.isArray(r.raw_images) ? r.raw_images : safeJsonParse(r.raw_images, []),
+        notes: r.notes || '',
+        status: r.status || 'new',
+        created_at: r.created_at,
+        updated_at: r.updated_at
+      })) });
+    }
+
+    if (method === 'GET' && pathname.startsWith('/api/admin/custom-designs/')) {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const id = Number(pathname.split('/').pop());
+      if (!id) return sendError(res, 400, 'Invalid design id');
+      const { rows } = await query(`
+        SELECT id, name, customer_id, customer_email, image_front_url, image_back_url,
+               metadata, raw_images, notes, status, created_at, updated_at
+        FROM custom_designs WHERE id = $1
+      `, [id]);
+      if (rows.length === 0) return sendError(res, 404, 'Design not found');
+      const r = rows[0];
+      return sendJson(res, 200, { design: {
+        id: Number(r.id),
+        name: r.name || '',
+        customer_id: r.customer_id ? Number(r.customer_id) : null,
+        customer_email: r.customer_email || '',
+        image_front_url: r.image_front_url || '',
+        image_back_url: r.image_back_url || '',
+        metadata: (typeof r.metadata === 'string') ? safeJsonParse(r.metadata, {}) : (r.metadata || {}),
+        raw_images: Array.isArray(r.raw_images) ? r.raw_images : safeJsonParse(r.raw_images, []),
+        notes: r.notes || '',
+        status: r.status || 'new',
+        created_at: r.created_at,
+        updated_at: r.updated_at
+      } });
+    }
+
+    if (method === 'POST' && pathname === '/api/admin/custom-designs') {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const body = await readJsonBody(req);
+      const name = sanitizeString(body.name || '', 160);
+      const customerEmail = sanitizeString(body.customer_email || '', 160);
+      const frontUrl = sanitizeImageUrl(body.image_front_url || '') || '';
+      const backUrl = sanitizeImageUrl(body.image_back_url || '') || '';
+      const metadata = (body.metadata && typeof body.metadata === 'object') ? body.metadata : {};
+      const rawImages = Array.isArray(body.raw_images) ? body.raw_images.map(sanitizeImageUrl).filter(Boolean) : [];
+      const notes = sanitizeString(body.notes || '', 1000);
+      const { rows } = await query(
+        `INSERT INTO custom_designs (name, customer_email, image_front_url, image_back_url, metadata, raw_images, notes)
+         VALUES ($1, $2, $3, $4, $5::jsonb, $6::jsonb, $7)
+         RETURNING id`,
+        [name, customerEmail, frontUrl, backUrl, JSON.stringify(metadata), JSON.stringify(rawImages), notes]
+      );
+      await logAudit(admin.email, 'CREATE', 'custom_design', rows[0].id, `Saved custom design "${name}"`);
+      broadcastEvent('custom_designs', 'created');
+      return sendJson(res, 201, { id: Number(rows[0].id) });
+    }
+
+    if (method === 'PATCH' && pathname.startsWith('/api/admin/custom-designs/')) {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const id = Number(pathname.split('/').pop());
+      if (!id) return sendError(res, 400, 'Invalid design id');
+      const body = await readJsonBody(req);
+      const status = sanitizeString(body.status || '', 30);
+      if (status) {
+        await query('UPDATE custom_designs SET status = $1, updated_at = NOW() WHERE id = $2', [status, id]);
+      }
+      await logAudit(admin.email, 'UPDATE', 'custom_design', id, `Status ${status}`);
+      broadcastEvent('custom_designs', 'updated');
+      return sendJson(res, 200, { ok: true });
+    }
+
+    if (method === 'DELETE' && pathname.startsWith('/api/admin/custom-designs/')) {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const id = Number(pathname.split('/').pop());
+      if (!id) return sendError(res, 400, 'Invalid design id');
+      await query('DELETE FROM custom_designs WHERE id = $1', [id]);
+      await logAudit(admin.email, 'DELETE', 'custom_design', id, 'Deleted custom design');
+      broadcastEvent('custom_designs', 'deleted');
+      return sendJson(res, 200, { ok: true });
+    }
+
     // Admin Products CRUD
     if (method === 'GET' && pathname === '/api/admin/products') {
       const admin = await requireAdmin(req, res);
@@ -1214,9 +1335,51 @@ const server = http.createServer(async (req, res) => {
       const status = sanitizeString(body.status, 20).toLowerCase();
       if (!ALLOWED_ORDER_STATUSES.includes(status)) return sendError(res, 400, `Invalid status. Allowed: ${ALLOWED_ORDER_STATUSES.join(', ')}`);
 
+      // Restore or consume stock when an order is cancelled / un-cancelled.
+      if (status === 'cancelled' && order.status !== 'cancelled') {
+        await withTransaction(async (client) => {
+          const { rows: items } = await client.query('SELECT product_id, qty FROM order_items WHERE order_id = $1', [id]);
+          for (const it of items) {
+            if (it.product_id) {
+              await client.query('UPDATE products SET stock_qty = stock_qty + $1, updated_at = NOW() WHERE id = $2', [it.qty, it.product_id]);
+            }
+          }
+          if (order.coupon_code) {
+            await client.query('UPDATE coupons SET used_count = GREATEST(0, used_count - 1) WHERE UPPER(code) = UPPER($1)', [order.coupon_code]);
+          }
+        });
+      } else if (status !== 'cancelled' && order.status === 'cancelled') {
+        // Re-cancel protection: only re-consume if enough stock exists.
+        try {
+          await withTransaction(async (client) => {
+            const { rows: items } = await client.query('SELECT product_id, qty FROM order_items WHERE order_id = $1', [id]);
+            for (const it of items) {
+              if (it.product_id) {
+                const { rows: pRows } = await client.query('SELECT stock_qty FROM products WHERE id = $1 FOR UPDATE', [it.product_id]);
+                const prod = pRows[0];
+                if (!prod || prod.stock_qty < it.qty) {
+                  const err = new Error('Not enough stock to un-cancel this order');
+                  err.expose = true;
+                  throw err;
+                }
+                await client.query('UPDATE products SET stock_qty = stock_qty - $1, updated_at = NOW() WHERE id = $2', [it.qty, it.product_id]);
+              }
+            }
+            if (order.coupon_code) {
+              await client.query('UPDATE coupons SET used_count = used_count + 1 WHERE UPPER(code) = UPPER($1)', [order.coupon_code]);
+            }
+          });
+        } catch (txErr) {
+          if (txErr && txErr.expose) return sendError(res, 400, txErr.message);
+          console.error('[Order] un-cancel failed:', txErr);
+          return sendError(res, 500, 'Unable to update order status');
+        }
+      }
+
       const { rows: upd } = await query('UPDATE orders SET status=$1, updated_at=NOW() WHERE id=$2 RETURNING *', [status, id]);
       await logAudit(admin.email, 'UPDATE_STATUS', 'order', order.order_number, `${order.status} → ${status}`);
       broadcastEvent('orders', 'status_updated', { orderId: id, orderNumber: order.order_number, status });
+      broadcastEvent('products', 'stock_updated');
       return sendJson(res, 200, { order: await getOrderWithItems(upd[0]) });
     }
 

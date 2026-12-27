@@ -167,3 +167,19 @@ CREATE UNIQUE INDEX IF NOT EXISTS idx_users_phone_unique ON users (phone)
   WHERE phone IS NOT NULL AND phone <> '';
 ALTER TABLE users DROP CONSTRAINT IF EXISTS users_role_check;
 ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('customer', 'admin', 'developer', 'admin,developer'));
+
+-- Custom T-shirt designs saved from the storefront editor.
+CREATE TABLE IF NOT EXISTS custom_designs (
+  id BIGSERIAL PRIMARY KEY,
+  name TEXT DEFAULT '',
+  customer_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+  customer_email TEXT DEFAULT '',
+  image_front_url TEXT DEFAULT '',
+  image_back_url TEXT DEFAULT '',
+  metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+  raw_images JSONB NOT NULL DEFAULT '[]'::jsonb,
+  notes TEXT DEFAULT '',
+  status TEXT NOT NULL DEFAULT 'new',
+  created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+  updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+);

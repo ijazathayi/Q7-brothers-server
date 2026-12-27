@@ -49,6 +49,22 @@ async function ensureAuthSchema() {
 
 export async function initPgDatabase() {
   await ensureAuthSchema();
+  await query(`
+    CREATE TABLE IF NOT EXISTS custom_designs (
+      id BIGSERIAL PRIMARY KEY,
+      name TEXT DEFAULT '',
+      customer_id BIGINT REFERENCES users(id) ON DELETE SET NULL,
+      customer_email TEXT DEFAULT '',
+      image_front_url TEXT DEFAULT '',
+      image_back_url TEXT DEFAULT '',
+      metadata JSONB NOT NULL DEFAULT '{}'::jsonb,
+      raw_images JSONB NOT NULL DEFAULT '[]'::jsonb,
+      notes TEXT DEFAULT '',
+      status TEXT NOT NULL DEFAULT 'new',
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW(),
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
   if (!isAuthConfigured()) {
     console.warn('[Auth] SUPABASE_PUBLISHABLE_KEY is empty. Email login stays off until you add it to backend/.env.');
   }
