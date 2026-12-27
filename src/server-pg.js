@@ -7,12 +7,18 @@ import { fileURLToPath } from 'node:url';
 import { query, withTransaction, initPgDatabase, getAllSettings, serializeProduct, logAudit } from './db-pg.js';
 import { generateOrderNumber, parseAuthToken } from './auth.js';
 import {
+  isAuthConfigured,
+  canAutoCreateAuthUsers,
   authSignUp,
   authSignIn,
   authRefresh,
   authGetUser,
   authSignOut,
   authUpdatePassword,
+  authCreateConfirmedUser,
+  authAdminFindUserByEmail,
+  authAdminUpdateUser,
+  authAdminDeleteUser,
   AuthError
 } from './supabase-auth.js';
 import { addEventClient, broadcastEvent, getConnectedClientCount } from './events.js';
@@ -180,6 +186,49 @@ async function requireAdmin(req, res) {
     return null;
   }
   return user;
+}
+
+function hasRole(role, wanted) {
+  return String(role || '')
+    .split(',')
+    .map(r => r.trim())
+    .includes(wanted);
+}
+
+// Only a 'developer' account can manage employees, roles, and accounts.
+async function requireDeveloper(req, res) {
+  const user = await requireAuth(req, res);
+  if (!user) return null;
+  if (!hasRole(user.role, 'developer')) {
+    sendError(res, 403, 'Developer privileges required');
+    return null;
+  }
+  return user;
+}
+
+const USER_ROLES = ['customer', 'admin', 'developer'];
+
+// Accept 'admin', 'developer', 'admin,developer', 'admin and developer', etc.
+// Returns a clean role value, or '' when a role is not valid.
+function normalizeUserRole(input) {
+  const parts = String(input || '').toLowerCase().split(/[\s,+/]+|and/).map(s => s.trim()).filter(Boolean);
+  if (parts.length === 0) return '';
+  const set = new Set();
+  for (const part of parts) {
+    if (!USER_ROLES.includes(part)) return '';
+    set.add(part);
+  }
+  if (set.has('admin') || set.has('developer')) set.delete('customer');
+  const out = [];
+  if (set.has('admin')) out.push('admin');
+  if (set.has('developer')) out.push('developer');
+  if (set.has('customer')) out.push('customer');
+  return out.join(',');
+}
+
+async function countOtherDevelopers(excludeId) {
+  const { rows } = await query('SELECT role FROM users WHERE id <> $1', [excludeId]);
+  return rows.filter(r => hasRole(r.role, 'developer')).length;
 }
 
 function serveUpload(res, filename, isHead = false) {
@@ -1204,6 +1253,205 @@ const server = http.createServer(async (req, res) => {
       if (!admin) return;
       const { rows } = await query('SELECT * FROM audit_logs ORDER BY id DESC LIMIT 100');
       return sendJson(res, 200, { logs: rows });
+    }
+
+    // ==================== DEVELOPER: EMPLOYEES & ROLES ====================
+    // A developer account can list all users, create employees, edit them, change roles, and delete them.
+
+    if (method === 'GET' && pathname === '/api/admin/users') {
+      const dev = await requireDeveloper(req, res);
+      if (!dev) return;
+      const { rows } = await query(`
+        SELECT u.id, u.name, u.email, u.phone, u.role, u.created_at,
+          (u.auth_user_id IS NOT NULL) AS auth_linked,
+          (SELECT COUNT(*)::int FROM orders o WHERE o.customer_id = u.id OR LOWER(o.email) = LOWER(u.email)) AS order_count
+        FROM users u
+        ORDER BY (CASE WHEN u.role = 'customer' THEN 1 ELSE 0 END) ASC, LOWER(u.name) ASC, u.id ASC
+      `);
+      const users = rows.map(r => ({
+        ...publicUser(r),
+        auth_linked: Boolean(r.auth_linked),
+        order_count: Number(r.order_count || 0)
+      }));
+      return sendJson(res, 200, { users });
+    }
+
+    if (method === 'POST' && pathname === '/api/admin/users') {
+      const dev = await requireDeveloper(req, res);
+      if (!dev) return;
+      const body = await readJsonBody(req);
+      const role = normalizeUserRole(body.role || 'customer');
+      const name = sanitizeString(body.name || '', 100);
+      const email = String(body.email || '').trim().toLowerCase();
+      const phone = normalizePhone(body.phone || '');
+      const password = String(body.password || '');
+
+      if (!role) return sendError(res, 400, 'Role must be customer, admin, developer, or admin,developer');
+      if (!name) return sendError(res, 400, 'Full name is required');
+      if (!isValidEmail(email)) return sendError(res, 400, 'Enter a valid email address');
+      if (!phone) return sendError(res, 400, 'Enter a valid mobile number with country code (for example +91 98765 43210)');
+      if (password.length < 6) return sendError(res, 400, 'Password must be at least 6 characters');
+
+      const { rows: dupEmail } = await query('SELECT id FROM users WHERE LOWER(email) = $1', [email]);
+      if (dupEmail.length > 0) return sendError(res, 409, `A user with email ${email} already exists`);
+      const { rows: dupPhone } = await query('SELECT id FROM users WHERE phone = $1', [phone]);
+      if (dupPhone.length > 0) return sendError(res, 409, `The mobile number ${phone} is already registered`);
+
+      if (!isAuthConfigured()) {
+        return sendError(res, 503, 'Supabase Auth is not configured. Add SUPABASE_URL and SUPABASE_PUBLISHABLE_KEY to backend/.env.');
+      }
+
+      let authUser = null;
+      let emailConfirmationRequired = false;
+      if (canAutoCreateAuthUsers()) {
+        const created = await authCreateConfirmedUser({ email, password, name, phone });
+        if (created.created) {
+          authUser = created.user;
+        } else if (created.exists) {
+          authUser = await authAdminFindUserByEmail(email);
+          if (!authUser) return sendError(res, 409, `A sign-in account with email ${email} already exists`);
+        } else {
+          return sendError(res, 502, `Could not create the sign-in account: ${created.reason}`);
+        }
+      } else {
+        // No secret key: normal sign-up. It may need email confirmation before the first sign-in.
+        const { authUser: created, session } = await authSignUp({ email, password, name, phone });
+        authUser = created;
+        emailConfirmationRequired = !session;
+      }
+      if (!authUser?.id) return sendError(res, 502, 'Supabase Auth did not return a user id');
+
+      let row;
+      try {
+        const { rows } = await query(
+          `INSERT INTO users (auth_user_id, name, email, phone, role)
+           VALUES ($1, $2, $3, $4, $5)
+           RETURNING id, name, email, phone, role, created_at`,
+          [authUser.id, name, email, phone, role]
+        );
+        row = rows[0];
+      } catch (err) {
+        if (err.code === '23505') return sendError(res, 409, 'This email or mobile number is already used by another profile');
+        throw err;
+      }
+
+      await logAudit(dev.email, 'CREATE', 'user', row.id, `Created ${role} account "${name}" <${email}>`);
+      broadcastEvent('customers', 'created');
+      return sendJson(res, 201, {
+        user: publicUser(row),
+        email_confirmation_required: emailConfirmationRequired
+      });
+    }
+
+    const adminUserMatch = pathname.match(/^\/api\/admin\/users\/(\d+)$/);
+    if (adminUserMatch) {
+      const targetId = Number(adminUserMatch[1]);
+
+      if (method === 'PUT') {
+        const dev = await requireDeveloper(req, res);
+        if (!dev) return;
+        const { rows: found } = await query('SELECT * FROM users WHERE id = $1', [targetId]);
+        const existing = found[0];
+        if (!existing) return sendError(res, 404, 'User not found');
+
+        const body = await readJsonBody(req);
+        const has = (key) => Object.prototype.hasOwnProperty.call(body, key) && body[key] !== undefined;
+        const name = has('name') ? sanitizeString(body.name, 100) : existing.name;
+        const phone = has('phone') ? normalizePhone(body.phone) : existing.phone;
+        const role = has('role') ? normalizeUserRole(body.role) : normalizeUserRole(existing.role);
+        const newEmail = has('email') ? String(body.email || '').trim().toLowerCase() : String(existing.email || '').toLowerCase();
+        const password = has('password') ? String(body.password || '') : '';
+
+        if (!name) return sendError(res, 400, 'Full name cannot be empty');
+        if (!phone) return sendError(res, 400, 'Enter a valid mobile number with country code (for example +91 98765 43210)');
+        if (!role) return sendError(res, 400, 'Role must be customer, admin, developer, or admin,developer');
+        if (!isValidEmail(newEmail)) return sendError(res, 400, 'Enter a valid email address');
+        if (password !== '' && password.length < 6) return sendError(res, 400, 'Password must be at least 6 characters');
+
+        const oldRole = normalizeUserRole(existing.role);
+        const roleChanged = role !== oldRole;
+        if (roleChanged) {
+          if (Number(existing.id) === dev.id) {
+            return sendError(res, 400, 'You cannot change your own role');
+          }
+          if (hasRole(existing.role, 'developer') && !hasRole(role, 'developer') && (await countOtherDevelopers(existing.id)) === 0) {
+            return sendError(res, 400, 'At least one developer account must remain');
+          }
+        }
+
+        const { rows: emailDup } = await query('SELECT id FROM users WHERE LOWER(email) = $1 AND id <> $2', [newEmail, existing.id]);
+        if (emailDup.length > 0) return sendError(res, 409, `Email ${newEmail} is already used by another user`);
+        const { rows: phoneDup } = await query('SELECT id FROM users WHERE phone = $1 AND id <> $2', [phone, existing.id]);
+        if (phoneDup.length > 0) return sendError(res, 409, `The mobile number ${phone} is already registered`);
+
+        const oldEmail = String(existing.email || '').toLowerCase();
+        const emailChanged = newEmail !== oldEmail;
+        let authId = existing.auth_user_id;
+        if (!authId && canAutoCreateAuthUsers()) {
+          const foundAuth = (await authAdminFindUserByEmail(oldEmail)) || (emailChanged ? await authAdminFindUserByEmail(newEmail) : null);
+          if (foundAuth?.id) authId = foundAuth.id;
+        }
+
+        if (emailChanged || password !== '') {
+          if (!authId) {
+            return sendError(res, 400, 'This user has no sign-in account. Add SUPABASE_SERVICE_ROLE_KEY to backend/.env or create the account again.');
+          }
+          if (!canAutoCreateAuthUsers()) {
+            return sendError(res, 400, 'Changing email or password needs SUPABASE_SERVICE_ROLE_KEY in backend/.env');
+          }
+          await authAdminUpdateUser(authId, {
+            email: emailChanged ? newEmail : undefined,
+            password: password || undefined,
+            user_metadata: { name, phone }
+          });
+        }
+
+        const { rows: updated } = await query(
+          `UPDATE users SET
+             auth_user_id = COALESCE(auth_user_id, $1::uuid),
+             name = $2, email = $3, phone = $4, role = $5
+           WHERE id = $6
+           RETURNING id, name, email, phone, role, created_at`,
+          [authId || null, name, newEmail, phone, role, existing.id]
+        );
+        const row = updated[0];
+
+        const changes = [];
+        if (name !== existing.name) changes.push(`name "${existing.name}" -> "${name}"`);
+        if (emailChanged) changes.push(`email ${existing.email} -> ${newEmail}`);
+        if (phone !== existing.phone) changes.push(`mobile ${existing.phone} -> ${phone}`);
+        if (roleChanged) changes.push(`role ${existing.role} -> ${role}`);
+        if (password !== '') changes.push('password reset');
+        await logAudit(
+          dev.email,
+          roleChanged ? 'UPDATE_ROLE' : 'UPDATE',
+          'user',
+          row.id,
+          `Updated ${name} <${newEmail}>: ${changes.join(', ') || 'no field changes'}`
+        );
+        broadcastEvent('customers', 'updated');
+        return sendJson(res, 200, { user: publicUser(row) });
+      }
+
+      if (method === 'DELETE') {
+        const dev = await requireDeveloper(req, res);
+        if (!dev) return;
+        const { rows: found } = await query('SELECT * FROM users WHERE id = $1', [targetId]);
+        const existing = found[0];
+        if (!existing) return sendError(res, 404, 'User not found');
+        if (Number(existing.id) === dev.id) return sendError(res, 400, 'You cannot delete your own account');
+        if (hasRole(existing.role, 'developer') && (await countOtherDevelopers(existing.id)) === 0) {
+          return sendError(res, 400, 'At least one developer account must remain');
+        }
+
+        if (existing.auth_user_id && canAutoCreateAuthUsers()) {
+          await authAdminDeleteUser(existing.auth_user_id);
+        }
+        await query('DELETE FROM users WHERE id = $1', [existing.id]);
+        await logAudit(dev.email, 'DELETE', 'user', existing.id, `Deleted ${existing.role} account "${existing.name}" <${existing.email}>`);
+        broadcastEvent('customers', 'deleted');
+        return sendJson(res, 200, { message: 'Account deleted' });
+      }
     }
 
     return sendError(res, 404, `Route not found: ${method} ${pathname}`);

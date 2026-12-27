@@ -247,6 +247,18 @@ export async function authAdminFindUserByEmail(email) {
   return null;
 }
 
+// Delete a Supabase Auth user (admin only). Returns false when the account is already gone.
+export async function authAdminDeleteUser(authId) {
+  if (!authId) return false;
+  try {
+    await adminRequest(`/admin/users/${encodeURIComponent(authId)}`, { method: 'DELETE' });
+    return true;
+  } catch (err) {
+    if (err instanceof AuthError && /not found|does not exist|\(404\)/i.test(err.message)) return false;
+    throw err;
+  }
+}
+
 // Update email, password, or metadata of a Supabase Auth user (admin only).
 export async function authAdminUpdateUser(authId, patch = {}) {
   const body = {};
