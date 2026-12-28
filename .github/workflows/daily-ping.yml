@@ -1,18 +1,35 @@
-name: Daily Keep-Alive Ping
+name: Keep-Alive Ping
 
+# Pings the backend every 5 minutes so the free Render server does not sleep.
+# Render sleeps after 15 minutes with no requests.
 on:
   schedule:
-    # Runs every day at 06:00 UTC (11:30 AM IST)
-    - cron: '0 6 * * *'
+    - cron: '*/5 * * * *'
   workflow_dispatch:
+
+concurrency:
+  group: keep-alive-ping
+  cancel-in-progress: false
 
 jobs:
   ping:
     runs-on: ubuntu-latest
+    timeout-minutes: 5
     steps:
-      - name: Ping Q7 Brothers Server & Supabase DB
+      - name: Ping Q7 Brothers Server
         run: |
-          echo "Pinging https://q7-brothers-server.onrender.com/api/health ..."
-          curl -fsS --max-time 60 "https://q7-brothers-server.onrender.com/api/health"
-          echo ""
-          echo "Keep-alive ping completed at $(date -u)"
+          url="https://q7-brothers-server.onrender.com/api/health"
+          echo "Pinging $url ..."
+          # A sleeping server can take up to about 60 seconds to wake up.
+          # Try 3 times, with a short pause between tries.
+          for attempt in 1 2 3; do
+            if curl -fsS --max-time 120 "$url"; then
+              echo ""
+              echo "Keep-alive ping OK (attempt $attempt) at $(date -u)"
+              exit 0
+            fi
+            echo "Ping failed (attempt $attempt). Retrying in 10 seconds..."
+            sleep 10
+          done
+          echo "Keep-alive ping failed after 3 attempts at $(date -u)"
+          exit 1
