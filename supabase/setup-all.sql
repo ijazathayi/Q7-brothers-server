@@ -44,7 +44,7 @@ CREATE TABLE IF NOT EXISTS products (
   low_stock_threshold INTEGER NOT NULL DEFAULT 10,
   featured BOOLEAN NOT NULL DEFAULT FALSE,
   active BOOLEAN NOT NULL DEFAULT TRUE,
-  rating NUMERIC(3, 2) NOT NULL DEFAULT 4.8,
+  rating NUMERIC(3, 2) NOT NULL DEFAULT 0,
   review_count INTEGER NOT NULL DEFAULT 0,
   image_url TEXT DEFAULT '',
   gallery_json JSONB NOT NULL DEFAULT '[]'::jsonb,

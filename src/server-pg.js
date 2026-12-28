@@ -22,6 +22,7 @@ import {
   AuthError
 } from './supabase-auth.js';
 import { addEventClient, broadcastEvent, getConnectedClientCount } from './events.js';
+import { isStorageConfigured, storeImageBuffer } from './storage.js';
 import {
   slugify,
   isValidEmail,
@@ -120,6 +121,17 @@ function imageExtFromBuffer(buffer) {
   if (buffer.length >= 6 && buffer.subarray(0, 4).toString('ascii') === 'GIF8') return '.gif';
   if (buffer.length >= 12 && buffer.subarray(0, 4).toString('ascii') === 'RIFF' && buffer.subarray(8, 12).toString('ascii') === 'WEBP') return '.webp';
   return '';
+}
+
+// Save an uploaded image and return its URL.
+// Uses Supabase Storage when it is set up, so images survive server restarts.
+// Falls back to the local uploads folder only for local development.
+async function persistUploadedImage(buffer, filename, ext) {
+  if (isStorageConfigured()) {
+    return storeImageBuffer(buffer, filename, MIME_TYPES[ext] || 'application/octet-stream');
+  }
+  fs.writeFileSync(path.join(UPLOADS_DIR, filename), buffer);
+  return `/uploads/${filename}`;
 }
 
 await initPgDatabase();
@@ -1019,8 +1031,13 @@ const server = http.createServer(async (req, res) => {
       const detectedExt = imageExtFromBuffer(buffer);
       if (!detectedExt) return sendError(res, 400, 'This file is not a valid image.');
       const filename = `q7-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${detectedExt}`;
-      fs.writeFileSync(path.join(UPLOADS_DIR, filename), buffer);
-      return sendJson(res, 201, { url: `/uploads/${filename}`, filename });
+      try {
+        const url = await persistUploadedImage(buffer, filename, detectedExt);
+        return sendJson(res, 201, { url, filename });
+      } catch (err) {
+        console.error('Image upload failed:', err.message);
+        return sendError(res, 503, 'Image upload failed. Please try again.');
+      }
     }
 
     // Only the owner of a saved design can open, change or delete it.
@@ -1185,9 +1202,15 @@ const server = http.createServer(async (req, res) => {
       const detectedExt = imageExtFromBuffer(buffer);
       if (!detectedExt) return sendError(res, 400, 'This file is not a valid image.');
       const filename = `q7-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${detectedExt}`;
-      fs.writeFileSync(path.join(UPLOADS_DIR, filename), buffer);
+      let url;
+      try {
+        url = await persistUploadedImage(buffer, filename, detectedExt);
+      } catch (err) {
+        console.error('Image upload failed:', err.message);
+        return sendError(res, 503, 'Image upload failed. Please try again.');
+      }
       await logAudit(admin.email, 'UPLOAD', 'media', filename, `Uploaded ${filename}`);
-      return sendJson(res, 201, { url: `/uploads/${filename}`, filename });
+      return sendJson(res, 201, { url, filename });
     }
 
     // Custom T-shirt designs saved from the storefront editor
@@ -1335,8 +1358,8 @@ const server = http.createServer(async (req, res) => {
         `INSERT INTO products (
           sku, name, slug, category_id, description, material, fit,
           price, compare_price, badge, sizes_json, colors_json,
-          stock_qty, low_stock_threshold, featured, active, image_url, gallery_json
-        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17,$18::jsonb)
+          stock_qty, low_stock_threshold, featured, active, image_url, gallery_json, rating, review_count
+        ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11::jsonb,$12::jsonb,$13,$14,$15,$16,$17,$18::jsonb,0,0)
         RETURNING *`,
         [
           sku, name, slug, categoryId, description, material, fit,
