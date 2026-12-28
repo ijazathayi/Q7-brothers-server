@@ -77,13 +77,15 @@ export function initDatabase() {
     CREATE TABLE IF NOT EXISTS reviews (
       id INTEGER PRIMARY KEY AUTOINCREMENT,
       product_id INTEGER NOT NULL,
+      user_id INTEGER,
       customer_name TEXT NOT NULL,
       rating INTEGER NOT NULL CHECK(rating >= 1 AND rating <= 5),
       title TEXT DEFAULT '',
       comment TEXT NOT NULL,
       verified_purchase INTEGER NOT NULL DEFAULT 1,
       created_at TEXT NOT NULL DEFAULT (datetime('now')),
-      FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE
+      FOREIGN KEY (product_id) REFERENCES products(id) ON DELETE CASCADE,
+      FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE SET NULL
     );
 
     CREATE TABLE IF NOT EXISTS coupons (
@@ -183,6 +185,12 @@ export function initDatabase() {
     CREATE INDEX IF NOT EXISTS idx_orders_email ON orders(email);
     CREATE INDEX IF NOT EXISTS idx_reviews_product ON reviews(product_id);
   `);
+
+  // Older databases do not have reviews.user_id yet.
+  const reviewCols = db.prepare('PRAGMA table_info(reviews)').all().map(c => c.name);
+  if (!reviewCols.includes('user_id')) {
+    db.exec('ALTER TABLE reviews ADD COLUMN user_id INTEGER');
+  }
 
   seedIfEmpty();
 }

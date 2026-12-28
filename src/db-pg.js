@@ -49,6 +49,8 @@ async function ensureAuthSchema() {
 
 export async function initPgDatabase() {
   await ensureAuthSchema();
+  // One review per customer per product: link a review to the account that wrote it.
+  await query('ALTER TABLE reviews ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id) ON DELETE SET NULL');
   await query(`
     CREATE TABLE IF NOT EXISTS custom_designs (
       id BIGSERIAL PRIMARY KEY,

@@ -403,6 +403,28 @@ async function getOrderWithItems(orderRow) {
   };
 }
 
+// Review rule: a customer can review a product only after the order is delivered.
+// Returns: guest | reviewed | eligible | awaiting_delivery | not_purchased
+async function getReviewStatusFor(user, productId) {
+  if (!user) return 'guest';
+  const { rows: reviewed } = await query('SELECT 1 FROM reviews WHERE product_id = $1 AND user_id = $2 LIMIT 1', [productId, user.id]);
+  if (reviewed.length > 0) return 'reviewed';
+  const { rows: delivered } = await query(
+    `SELECT 1 FROM orders o JOIN order_items oi ON oi.order_id = o.id
+     WHERE (o.customer_id = $1 OR LOWER(o.email) = LOWER($2))
+       AND o.status = 'delivered' AND oi.product_id = $3 LIMIT 1`,
+    [user.id, user.email, productId]
+  );
+  if (delivered.length > 0) return 'eligible';
+  const { rows: pending } = await query(
+    `SELECT 1 FROM orders o JOIN order_items oi ON oi.order_id = o.id
+     WHERE (o.customer_id = $1 OR LOWER(o.email) = LOWER($2))
+       AND o.status NOT IN ('cancelled', 'delivered') AND oi.product_id = $3 LIMIT 1`,
+    [user.id, user.email, productId]
+  );
+  return pending.length > 0 ? 'awaiting_delivery' : 'not_purchased';
+}
+
 async function ensureUniqueSlug(table, baseSlug, excludeId = null) {
   let candidate = slugify(baseSlug) || `item-${Date.now()}`;
   let suffix = 1;
@@ -578,7 +600,12 @@ const server = http.createServer(async (req, res) => {
          FROM reviews WHERE product_id = $1 ORDER BY created_at DESC, id DESC`,
         [product.id]
       );
-      return sendJson(res, 200, { product: serializeProduct(product), reviews });
+      let reviewStatus = 'guest';
+      try {
+        const viewer = await getAuthenticatedUser(req);
+        if (viewer) reviewStatus = await getReviewStatusFor(viewer, Number(product.id));
+      } catch { /* the public product view still works when the token is bad */ }
+      return sendJson(res, 200, { product: serializeProduct(product), reviews, review_status: reviewStatus });
     }
 
     const reviewMatch = pathname.match(/^\/api\/products\/(\d+)\/reviews$/);
@@ -590,6 +617,15 @@ const server = http.createServer(async (req, res) => {
       const { rows: pRows } = await query('SELECT id FROM products WHERE id = $1 AND active = TRUE', [productId]);
       if (pRows.length === 0) return sendError(res, 404, 'Product not found');
 
+      // Only a customer with a delivered order for this product can write a review.
+      const reviewStatus = await getReviewStatusFor(reviewer, productId);
+      if (reviewStatus === 'reviewed') return sendError(res, 409, 'You have already reviewed this product.');
+      if (reviewStatus !== 'eligible') {
+        return sendError(res, 403, reviewStatus === 'awaiting_delivery'
+          ? 'You can write a review after your order is delivered.'
+          : 'Only customers who bought this product can write a review.');
+      }
+
       const body = await readJsonBody(req);
       const customerName = sanitizeString(reviewer.name || body.customer_name, 80);
       const rating = Math.min(5, Math.max(1, Math.round(toNumber(body.rating, 5))));
@@ -598,9 +634,9 @@ const server = http.createServer(async (req, res) => {
       if (!customerName || !comment) return sendError(res, 400, 'Name and review comment are required');
 
       await query(
-        `INSERT INTO reviews (product_id, customer_name, rating, title, comment, verified_purchase)
-         VALUES ($1, $2, $3, $4, $5, TRUE)`,
-        [productId, customerName, rating, title, comment]
+        `INSERT INTO reviews (product_id, customer_name, rating, title, comment, verified_purchase, user_id)
+         VALUES ($1, $2, $3, $4, $5, TRUE, $6)`,
+        [productId, customerName, rating, title, comment, reviewer.id]
       );
 
       const { rows: stats } = await query('SELECT AVG(rating)::float AS avg_rating, COUNT(*)::int AS cnt FROM reviews WHERE product_id = $1', [productId]);
@@ -905,7 +941,25 @@ const server = http.createServer(async (req, res) => {
         [user.id, user.email]
       );
       const orders = await Promise.all(rows.map(getOrderWithItems));
-      return sendJson(res, 200, { orders });
+      // Items from delivered orders that this customer can review now.
+      const seen = new Set();
+      const candidates = [];
+      for (const o of orders) {
+        if (o.status !== 'delivered') continue;
+        for (const it of (o.items || [])) {
+          const pid = it.product_id ? Number(it.product_id) : 0;
+          if (!pid || seen.has(pid)) continue;
+          seen.add(pid);
+          candidates.push({ product_id: pid, product_name: it.product_name, image_url: it.image_url || '', order_number: o.order_number });
+        }
+      }
+      let reviewedProductIds = [];
+      if (seen.size > 0) {
+        const { rows: revRows } = await query('SELECT DISTINCT product_id FROM reviews WHERE user_id = $1', [user.id]);
+        reviewedProductIds = revRows.map(r => Number(r.product_id));
+      }
+      const reviewable = candidates.filter(c => !reviewedProductIds.includes(c.product_id));
+      return sendJson(res, 200, { orders, reviewable, reviewed_product_ids: reviewedProductIds });
     }
 
     if (method === 'PUT' && pathname === '/api/account/profile') {
@@ -947,6 +1001,122 @@ const server = http.createServer(async (req, res) => {
       }
       await authUpdatePassword(user.token, newPassword);
       return sendJson(res, 200, { message: 'Password changed successfully' });
+    }
+
+    // ==================== CUSTOMER ACCOUNT: SAVED T-SHIRT DESIGNS ====================
+
+    // Upload one image file for a saved design. Any signed-in account can use this.
+    if (method === 'POST' && pathname === '/api/account/upload') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!rateLimit(req, res, 'account-upload', 60, 5 * 60 * 1000)) return;
+      const body = await readJsonBody(req, 12 * 1024 * 1024);
+      const dataUrl = String(body.dataUrl || '');
+      const match = dataUrl.match(/^data:image\/(png|jpeg|jpg|webp|gif);base64,([A-Za-z0-9+/=]+)$/);
+      if (!match) return sendError(res, 400, 'Invalid image format. Allowed: PNG, JPG, WEBP, GIF.');
+      const buffer = Buffer.from(match[2], 'base64');
+      if (buffer.length > 6 * 1024 * 1024) return sendError(res, 400, 'Image exceeds 6MB limit');
+      const detectedExt = imageExtFromBuffer(buffer);
+      if (!detectedExt) return sendError(res, 400, 'This file is not a valid image.');
+      const filename = `q7-${Date.now()}-${crypto.randomBytes(4).toString('hex')}${detectedExt}`;
+      fs.writeFileSync(path.join(UPLOADS_DIR, filename), buffer);
+      return sendJson(res, 201, { url: `/uploads/${filename}`, filename });
+    }
+
+    // Only the owner of a saved design can open, change or delete it.
+    const accountDesignRow = (r) => ({
+      id: Number(r.id),
+      name: r.name || '',
+      image_front_url: r.image_front_url || '',
+      image_back_url: r.image_back_url || '',
+      metadata: (typeof r.metadata === 'string') ? safeJsonParse(r.metadata, {}) : (r.metadata || {}),
+      status: r.status || 'new',
+      created_at: r.created_at,
+      updated_at: r.updated_at
+    });
+    const findOwnDesign = async (id, user) => {
+      const { rows } = await query(
+        `SELECT id, name, image_front_url, image_back_url, metadata, status, created_at, updated_at
+         FROM custom_designs
+         WHERE id = $1 AND (customer_id = $2 OR LOWER(customer_email) = LOWER($3))`,
+        [id, user.id, user.email]
+      );
+      return rows[0] || null;
+    };
+
+    if (method === 'GET' && pathname === '/api/account/designs') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const { rows } = await query(
+        `SELECT id, name, image_front_url, image_back_url, metadata, status, created_at, updated_at
+         FROM custom_designs
+         WHERE customer_id = $1 OR LOWER(customer_email) = LOWER($2)
+         ORDER BY updated_at DESC, id DESC`,
+        [user.id, user.email]
+      );
+      return sendJson(res, 200, { designs: rows.map(accountDesignRow) });
+    }
+
+    if (method === 'GET' && /^\/api\/account\/designs\/\d+$/.test(pathname)) {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const id = Number(pathname.split('/').pop());
+      const row = await findOwnDesign(id, user);
+      if (!row) return sendError(res, 404, 'Design not found');
+      return sendJson(res, 200, { design: accountDesignRow(row) });
+    }
+
+    if (method === 'POST' && pathname === '/api/account/designs') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const body = await readJsonBody(req);
+      const name = sanitizeString(body.name || '', 160);
+      const frontUrl = sanitizeImageUrl(body.image_front_url || '') || '';
+      const backUrl = sanitizeImageUrl(body.image_back_url || '') || '';
+      const metadata = (body.metadata && typeof body.metadata === 'object') ? body.metadata : {};
+      const rawImages = Array.isArray(body.raw_images) ? body.raw_images.map(sanitizeImageUrl).filter(Boolean) : [];
+      const { rows } = await query(
+        `INSERT INTO custom_designs (name, customer_id, customer_email, image_front_url, image_back_url, metadata, raw_images, notes)
+         VALUES ($1, $2, $3, $4, $5, $6::jsonb, $7::jsonb, '')
+         RETURNING id`,
+        [name, user.id, user.email, frontUrl, backUrl, JSON.stringify(metadata), JSON.stringify(rawImages)]
+      );
+      broadcastEvent('custom_designs', 'created');
+      return sendJson(res, 201, { id: Number(rows[0].id) });
+    }
+
+    if (method === 'PUT' && /^\/api\/account\/designs\/\d+$/.test(pathname)) {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const id = Number(pathname.split('/').pop());
+      const row = await findOwnDesign(id, user);
+      if (!row) return sendError(res, 404, 'Design not found');
+      const body = await readJsonBody(req);
+      const name = sanitizeString(body.name || '', 160);
+      const frontUrl = sanitizeImageUrl(body.image_front_url || '') || '';
+      const backUrl = sanitizeImageUrl(body.image_back_url || '') || '';
+      const metadata = (body.metadata && typeof body.metadata === 'object') ? body.metadata : {};
+      const rawImages = Array.isArray(body.raw_images) ? body.raw_images.map(sanitizeImageUrl).filter(Boolean) : [];
+      await query(
+        `UPDATE custom_designs
+         SET name = $1, customer_id = $2, customer_email = $3, image_front_url = $4, image_back_url = $5,
+             metadata = $6::jsonb, raw_images = $7::jsonb, updated_at = NOW()
+         WHERE id = $8`,
+        [name, user.id, user.email, frontUrl, backUrl, JSON.stringify(metadata), JSON.stringify(rawImages), id]
+      );
+      broadcastEvent('custom_designs', 'updated');
+      return sendJson(res, 200, { id });
+    }
+
+    if (method === 'DELETE' && /^\/api\/account\/designs\/\d+$/.test(pathname)) {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const id = Number(pathname.split('/').pop());
+      const row = await findOwnDesign(id, user);
+      if (!row) return sendError(res, 404, 'Design not found');
+      await query('DELETE FROM custom_designs WHERE id = $1', [id]);
+      broadcastEvent('custom_designs', 'deleted');
+      return sendJson(res, 200, { ok: true });
     }
 
     // ==================== BACK-OFFICE ADMIN ENDPOINTS ====================

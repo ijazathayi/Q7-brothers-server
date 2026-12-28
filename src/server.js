@@ -211,6 +211,20 @@ function getOrderWithItems(orderRow) {
   return { ...orderRow, items };
 }
 
+// Review rule: a customer can review a product only after the order is delivered.
+// Returns: guest | reviewed | eligible | awaiting_delivery | not_purchased
+function getReviewStatusFor(user, productId) {
+  if (!user) return 'guest';
+  if (db.prepare('SELECT 1 FROM reviews WHERE product_id = ? AND user_id = ? LIMIT 1').get(productId, user.id)) {
+    return 'reviewed';
+  }
+  const owned = `SELECT 1 FROM orders o JOIN order_items oi ON oi.order_id = o.id
+    WHERE (o.customer_id = ? OR LOWER(o.email) = LOWER(?)) AND oi.product_id = ?`;
+  if (db.prepare(`${owned} AND o.status = 'delivered' LIMIT 1`).get(user.id, user.email, productId)) return 'eligible';
+  if (db.prepare(`${owned} AND o.status NOT IN ('cancelled', 'delivered') LIMIT 1`).get(user.id, user.email, productId)) return 'awaiting_delivery';
+  return 'not_purchased';
+}
+
 function ensureUniqueSlug(table, baseSlug, excludeId = null) {
   let candidate = slugify(baseSlug) || `item-${Date.now()}`;
   let suffix = 1;
@@ -383,18 +397,34 @@ const server = http.createServer(async (req, res) => {
         WHERE product_id = ?
         ORDER BY created_at DESC, id DESC
       `).all(row.id);
-      return sendJson(res, 200, { product: serializeProduct(row), reviews });
+      let reviewStatus = 'guest';
+      try {
+        const viewer = getAuthenticatedUser(req);
+        if (viewer) reviewStatus = getReviewStatusFor(viewer, Number(row.id));
+      } catch { /* the public product view still works when the token is bad */ }
+      return sendJson(res, 200, { product: serializeProduct(row), reviews, review_status: reviewStatus });
     }
 
     // Submit review
     const reviewMatch = pathname.match(/^\/api\/products\/(\d+)\/reviews$/);
     if (method === 'POST' && reviewMatch) {
+      const reviewer = requireAuth(req, res);
+      if (!reviewer) return;
       const productId = Number(reviewMatch[1]);
       const product = db.prepare('SELECT id FROM products WHERE id = ? AND active = 1').get(productId);
       if (!product) return sendError(res, 404, 'Product not found');
 
+      // Only a customer with a delivered order for this product can write a review.
+      const reviewStatus = getReviewStatusFor(reviewer, productId);
+      if (reviewStatus === 'reviewed') return sendError(res, 409, 'You have already reviewed this product.');
+      if (reviewStatus !== 'eligible') {
+        return sendError(res, 403, reviewStatus === 'awaiting_delivery'
+          ? 'You can write a review after your order is delivered.'
+          : 'Only customers who bought this product can write a review.');
+      }
+
       const body = await readJsonBody(req);
-      const customerName = sanitizeString(body.customer_name, 80);
+      const customerName = sanitizeString(reviewer.name || body.customer_name, 80);
       const rating = Math.min(5, Math.max(1, Math.round(toNumber(body.rating, 5))));
       const title = sanitizeString(body.title, 120);
       const comment = sanitizeString(body.comment, 1000);
@@ -404,9 +434,9 @@ const server = http.createServer(async (req, res) => {
       }
 
       db.prepare(`
-        INSERT INTO reviews (product_id, customer_name, rating, title, comment, verified_purchase)
-        VALUES (?, ?, ?, ?, ?, 1)
-      `).run(productId, customerName, rating, title, comment);
+        INSERT INTO reviews (product_id, customer_name, rating, title, comment, verified_purchase, user_id)
+        VALUES (?, ?, ?, ?, ?, 1, ?)
+      `).run(productId, customerName, rating, title, comment, reviewer.id);
 
       const stats = db.prepare('SELECT AVG(rating) AS avg_rating, COUNT(*) AS cnt FROM reviews WHERE product_id = ?').get(productId);
       db.prepare("UPDATE products SET rating = ?, review_count = ?, updated_at = datetime('now') WHERE id = ?")
@@ -678,7 +708,24 @@ const server = http.createServer(async (req, res) => {
         WHERE customer_id = ? OR LOWER(email) = LOWER(?)
         ORDER BY created_at DESC, id DESC
       `).all(user.id, user.email);
-      return sendJson(res, 200, { orders: rows.map(getOrderWithItems) });
+      const orders = rows.map(getOrderWithItems);
+      // Items from delivered orders that this customer can review now.
+      const seen = new Set();
+      const candidates = [];
+      for (const o of orders) {
+        if (o.status !== 'delivered') continue;
+        for (const it of (o.items || [])) {
+          const pid = it.product_id ? Number(it.product_id) : 0;
+          if (!pid || seen.has(pid)) continue;
+          seen.add(pid);
+          candidates.push({ product_id: pid, product_name: it.product_name, image_url: it.image_url || '', order_number: o.order_number });
+        }
+      }
+      const reviewedProductIds = seen.size > 0
+        ? db.prepare('SELECT DISTINCT product_id FROM reviews WHERE user_id = ?').all(user.id).map(r => Number(r.product_id))
+        : [];
+      const reviewable = candidates.filter(c => !reviewedProductIds.includes(c.product_id));
+      return sendJson(res, 200, { orders, reviewable, reviewed_product_ids: reviewedProductIds });
     }
 
     // ==================== BACK-OFFICE ADMIN ENDPOINTS ====================
