@@ -3,6 +3,7 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
+import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
 import { query, withTransaction, initPgDatabase, getAllSettings, serializeProduct, logAudit } from './db-pg.js';
 import { generateOrderNumber, parseAuthToken } from './auth.js';
@@ -21,7 +22,7 @@ import {
   authAdminDeleteUser,
   AuthError
 } from './supabase-auth.js';
-import { addEventClient, broadcastEvent, getConnectedClientCount } from './events.js';
+import { addEventClient, broadcastEvent as emitEvent, getConnectedClientCount } from './events.js';
 import { isStorageConfigured, storeImageBuffer } from './storage.js';
 import {
   slugify,
@@ -82,6 +83,35 @@ function publicSettings(all) {
     if (PUBLIC_SETTING_KEYS.has(key)) out[key] = all[key];
   }
   return out;
+}
+
+// Short memory cache for public GET data. It keeps page loads fast and
+// lowers the number of database round trips. Any DB change clears the cache.
+const publicCache = new Map();
+const PUBLIC_CACHE_TTL_MS = 60 * 1000;
+
+function clearPublicCache() {
+  publicCache.clear();
+}
+
+async function cachedPublic(key, load) {
+  const now = Date.now();
+  const hit = publicCache.get(key);
+  if (hit && hit.expiresAt > now) return hit.value;
+  const value = await load();
+  publicCache.set(key, { value, expiresAt: now + PUBLIC_CACHE_TTL_MS });
+  if (publicCache.size > 200) {
+    for (const [k, v] of publicCache) {
+      if (v.expiresAt <= now) publicCache.delete(k);
+    }
+  }
+  return value;
+}
+
+// Tell live clients about a DB change, and drop cached public data.
+function broadcastEvent(entity, action = 'updated', meta = {}) {
+  clearPublicCache();
+  emitEvent(entity, action, meta);
 }
 
 // Simple in-memory rate limiter (client IP + bucket). Good for one server instance.
@@ -154,7 +184,7 @@ function setSecurityHeaders(res) {
 // Allow only the live storefront, the live Back Office, and local dev origins.
 function setCorsHeaders(req, res) {
   setSecurityHeaders(res);
-  res.setHeader('Vary', 'Origin');
+  res.setHeader('Vary', 'Origin, Accept-Encoding');
   res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
   res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization');
   res.setHeader('Access-Control-Max-Age', '86400');
@@ -166,10 +196,23 @@ function setCorsHeaders(req, res) {
 
 function sendJson(res, status, data) {
   setSecurityHeaders(res);
-  const body = JSON.stringify(data);
+  const body = Buffer.from(JSON.stringify(data));
+  const acceptEncoding = String(res.req?.headers?.['accept-encoding'] || '');
+  if (body.length > 1024 && /\bgzip\b/.test(acceptEncoding)) {
+    const gz = zlib.gzipSync(body, { level: 6 });
+    res.writeHead(status, {
+      'Content-Type': 'application/json; charset=utf-8',
+      'Cache-Control': 'no-store',
+      'Content-Encoding': 'gzip',
+      'Content-Length': gz.length
+    });
+    res.end(gz);
+    return;
+  }
   res.writeHead(status, {
     'Content-Type': 'application/json; charset=utf-8',
-    'Cache-Control': 'no-store'
+    'Cache-Control': 'no-store',
+    'Content-Length': body.length
   });
   res.end(body);
 }
@@ -352,7 +395,7 @@ function serveUpload(req, res, filename, isHead = false) {
     'Content-Type': contentType,
     'Content-Length': stat.size,
     'X-Content-Type-Options': 'nosniff',
-    'Cache-Control': 'public, max-age=300'
+    'Cache-Control': 'public, max-age=86400'
   });
   if (isHead) {
     res.end();
@@ -503,29 +546,32 @@ const server = http.createServer(async (req, res) => {
     // ==================== PUBLIC STOREFRONT ENDPOINTS ====================
 
     if (method === 'GET' && pathname === '/api/storefront') {
-      const [settings, catRes, banRes, coupRes] = await Promise.all([
-        getAllSettings(),
-        query(`
-          SELECT c.*, (
-            SELECT COUNT(*)::int FROM products p WHERE p.category_id = c.id AND p.active = TRUE
-          ) AS product_count
-          FROM categories c WHERE c.active = TRUE
-          ORDER BY c.sort_order ASC, c.id ASC
-        `),
-        query('SELECT * FROM banners WHERE active = TRUE ORDER BY sort_order ASC, id ASC'),
-        query(`
-          SELECT code, type, value, min_order, expires_at
-          FROM coupons
-          WHERE active = TRUE AND (expires_at IS NULL OR expires_at >= CURRENT_DATE)
-          ORDER BY value DESC
-        `)
-      ]);
-      return sendJson(res, 200, {
-        settings: publicSettings(settings),
-        categories: catRes.rows.map(c => ({ ...c, id: Number(c.id) })),
-        banners: banRes.rows.map(b => ({ ...b, id: Number(b.id) })),
-        promotions: coupRes.rows.map(c => ({ ...c, value: Number(c.value), min_order: Number(c.min_order) }))
+      const payload = await cachedPublic('storefront', async () => {
+        const [settings, catRes, banRes, coupRes] = await Promise.all([
+          getAllSettings(),
+          query(`
+            SELECT c.*, (
+              SELECT COUNT(*)::int FROM products p WHERE p.category_id = c.id AND p.active = TRUE
+            ) AS product_count
+            FROM categories c WHERE c.active = TRUE
+            ORDER BY c.sort_order ASC, c.id ASC
+          `),
+          query('SELECT * FROM banners WHERE active = TRUE ORDER BY sort_order ASC, id ASC'),
+          query(`
+            SELECT code, type, value, min_order, expires_at
+            FROM coupons
+            WHERE active = TRUE AND (expires_at IS NULL OR expires_at >= CURRENT_DATE)
+            ORDER BY value DESC
+          `)
+        ]);
+        return {
+          settings: publicSettings(settings),
+          categories: catRes.rows.map(c => ({ ...c, id: Number(c.id) })),
+          banners: banRes.rows.map(b => ({ ...b, id: Number(b.id) })),
+          promotions: coupRes.rows.map(c => ({ ...c, value: Number(c.value), min_order: Number(c.min_order) }))
+        };
       });
+      return sendJson(res, 200, payload);
     }
 
     if (method === 'GET' && pathname === '/api/categories') {
@@ -540,6 +586,7 @@ const server = http.createServer(async (req, res) => {
     }
 
     if (method === 'GET' && pathname === '/api/products') {
+      const payload = await cachedPublic(`products:${urlObj.search}`, async () => {
       const search = (urlObj.searchParams.get('search') || '').trim().toLowerCase();
       const category = (urlObj.searchParams.get('category') || '').trim().toLowerCase();
       const size = (urlObj.searchParams.get('size') || '').trim().toUpperCase();
@@ -591,7 +638,9 @@ const server = http.createServer(async (req, res) => {
       if (size && size !== 'ALL') {
         products = products.filter(p => p.sizes.map(s => String(s).toUpperCase()).includes(size));
       }
-      return sendJson(res, 200, { products, total: products.length });
+      return { products, total: products.length };
+      });
+      return sendJson(res, 200, payload);
     }
 
     const productMatch = pathname.match(/^\/api\/products\/([^/]+)$/);
