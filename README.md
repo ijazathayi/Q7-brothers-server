@@ -12,6 +12,14 @@ Copy `.env.example` to `.env` (never commit `.env`):
 - `SUPABASE_SERVICE_ROLE_KEY` — Server-only secret key (`sb_secret_...`). Needed to create admin/developer accounts with the user command, to change email or password, and to store uploaded images in Supabase Storage. Without it, uploaded images go to the local `uploads` folder, and free hosts lose them on restart.
 - `ALLOWED_ORIGINS` — optional comma-separated list of extra browser origins allowed to call the API. The live storefront, the live Back Office, and localhost are allowed by default.
 
+## Order Confirmation Email
+When a customer places an order, the server sends a confirmation email. It shows the order number, date, items, totals, payment method and delivery address. It is the customer's proof of purchase.
+The email uses [Resend](https://resend.com) over HTTPS, so no extra npm package is needed. Add these in Render Environment Variables (or `backend/.env`):
+- `RESEND_API_KEY` — API key from Resend. Without it, the email is skipped and logged, and the order still succeeds.
+- `EMAIL_FROM` — sender, for example `Q7 Brothers <orders@yourdomain.com>`. The domain must be verified in Resend. Without it, `onboarding@resend.dev` is used (Resend only delivers that to the Resend account owner's email).
+- `STOREFRONT_URL` — optional storefront address for the "View Your Orders" link. Default `https://q7-brothers.vercel.app`.
+The storefront success screen also shows the full receipt and a "View / Download Receipt" button. Customers can open receipts again from My Account -> My Orders -> View Receipt.
+
 ## Security
 - Only allowed origins get CORS headers. Other origins get `403` on sign-in, sign-up and other data changes.
 - Rate limits protect sign-in, sign-up, password change, order tracking, coupons, reviews, uploads and newsletter sign-up.

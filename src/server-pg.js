@@ -23,6 +23,7 @@ import {
   AuthError
 } from './supabase-auth.js';
 import { addEventClient, broadcastEvent as emitEvent, getConnectedClientCount } from './events.js';
+import { sendOrderConfirmationEmail } from './order-email.js';
 import { isStorageConfigured, storeImageBuffer } from './storage.js';
 import {
   slugify,
@@ -869,9 +870,11 @@ const server = http.createServer(async (req, res) => {
       }
 
       const fullOrder = await getOrderWithItems(createdOrder);
+      // Send the order confirmation email (proof of purchase). A mail failure never blocks the order.
+      const emailSent = await sendOrderConfirmationEmail(fullOrder, settings);
       broadcastEvent('orders', 'created', { orderNumber: fullOrder.order_number });
       broadcastEvent('products', 'stock_updated');
-      return sendJson(res, 201, { order: fullOrder });
+      return sendJson(res, 201, { order: fullOrder, email_sent: emailSent });
     }
 
     if (method === 'GET' && pathname === '/api/orders/track') {

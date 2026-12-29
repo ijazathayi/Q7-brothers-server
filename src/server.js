@@ -6,6 +6,7 @@ import { fileURLToPath } from 'node:url';
 import { db, initDatabase, getAllSettings, serializeProduct, logAudit } from './db.js';
 import { hashPassword, verifyPassword, generateToken, generateOrderNumber, parseAuthToken } from './auth.js';
 import { addEventClient, broadcastEvent, getConnectedClientCount } from './events.js';
+import { sendOrderConfirmationEmail } from './order-email.js';
 import {
   slugify,
   isValidEmail,
@@ -616,9 +617,11 @@ const server = http.createServer(async (req, res) => {
         return sendError(res, 400, txErr.message || 'Unable to place order');
       }
 
+      // Send the order confirmation email (proof of purchase). A mail failure never blocks the order.
+      const emailSent = await sendOrderConfirmationEmail(createdOrder, settings);
       broadcastEvent('orders', 'created', { orderNumber: createdOrder.order_number });
       broadcastEvent('products', 'stock_updated');
-      return sendJson(res, 201, { order: createdOrder });
+      return sendJson(res, 201, { order: createdOrder, email_sent: emailSent });
     }
 
     // Track order publicly by order number + email
