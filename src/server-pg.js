@@ -807,7 +807,7 @@ const server = http.createServer(async (req, res) => {
                 qty,
                 unit_price: Number(prod.price),
                 line_total: Math.round(Number(prod.price) * qty * 100) / 100,
-                image_url: prod.image_url || '/uploads/q7-logo.png'
+                image_url: prod.image_url || ''
               });
             } else {
               // Custom design item (no stock tracking).
@@ -822,7 +822,7 @@ const server = http.createServer(async (req, res) => {
                 qty,
                 unit_price: unitPrice,
                 line_total: Math.round(unitPrice * qty * 100) / 100,
-                image_url: sanitizeString(item.image_url || '', 500) || '/uploads/q7-logo.png'
+                image_url: sanitizeString(item.image_url || '', 500)
               });
             }
           }
@@ -1403,8 +1403,9 @@ const server = http.createServer(async (req, res) => {
       const lowStockThreshold = toPositiveInt(body.low_stock_threshold, 10);
       const featured = Boolean(body.featured);
       const active = body.active !== false;
-      const imageUrl = sanitizeImageUrl(body.image_url) || '/uploads/q7-logo.png';
-      const gallery = Array.isArray(body.gallery) && body.gallery.length > 0 ? body.gallery.map(sanitizeImageUrl).filter(Boolean) : [imageUrl];
+      const gallery = Array.isArray(body.gallery) ? body.gallery.map(sanitizeImageUrl).filter(Boolean) : [];
+      const imageUrl = sanitizeImageUrl(body.image_url) || gallery[0] || '';
+      if (imageUrl && !gallery.includes(imageUrl)) gallery.unshift(imageUrl);
 
       const { rows } = await query(
         `INSERT INTO products (
@@ -1462,7 +1463,7 @@ const server = http.createServer(async (req, res) => {
         const lowStockThreshold = body.low_stock_threshold !== undefined ? toPositiveInt(body.low_stock_threshold, existing.low_stock_threshold) : existing.low_stock_threshold;
         const featured = body.featured !== undefined ? Boolean(body.featured) : Boolean(existing.featured);
         const active = body.active !== undefined ? Boolean(body.active) : Boolean(existing.active);
-        const imageUrl = body.image_url !== undefined ? (sanitizeImageUrl(body.image_url) || existing.image_url) : existing.image_url;
+        const imageUrl = body.image_url !== undefined ? (sanitizeImageUrl(body.image_url) || '') : existing.image_url;
         const galleryJson = body.gallery !== undefined ? JSON.stringify((Array.isArray(body.gallery) ? body.gallery : []).map(sanitizeImageUrl).filter(Boolean)) : (imageUrl !== existing.image_url ? JSON.stringify([imageUrl]) : JSON.stringify(existing.gallery_json));
 
         await query(

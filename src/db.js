@@ -537,7 +537,7 @@ export function serializeProduct(row, categoryMap = null) {
     active: Boolean(row.active),
     rating: Number(row.rating || 0),
     review_count: Number(row.review_count || 0),
-    image_url: row.image_url || '/uploads/q7-brothers.png',
+    image_url: row.image_url || gallery[0] || '',
     gallery,
     created_at: row.created_at,
     updated_at: row.updated_at
