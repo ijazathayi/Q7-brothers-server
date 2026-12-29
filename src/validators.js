@@ -66,3 +66,19 @@ export const ALLOWED_ORDER_STATUSES = [
   'delivered',
   'cancelled'
 ];
+
+// Orders move in one fixed flow: pending -> confirmed -> packed -> shipped -> delivered.
+// An order can be cancelled before it is shipped. Delivered and cancelled are final.
+export const ORDER_STATUS_FLOW = {
+  pending: ['confirmed', 'cancelled'],
+  confirmed: ['packed', 'cancelled'],
+  packed: ['shipped', 'cancelled'],
+  shipped: ['delivered'],
+  delivered: [],
+  cancelled: []
+};
+
+export function canChangeOrderStatus(from, to) {
+  if (from === to) return true;
+  return (ORDER_STATUS_FLOW[from] || []).includes(to);
+}

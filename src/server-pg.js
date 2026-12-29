@@ -34,6 +34,8 @@ import {
   sanitizeString,
   sanitizeImageUrl,
   ALLOWED_ORDER_STATUSES,
+  ORDER_STATUS_FLOW,
+  canChangeOrderStatus,
   safeJsonParse
 } from './validators.js';
 
@@ -1580,6 +1582,11 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       const status = sanitizeString(body.status, 20).toLowerCase();
       if (!ALLOWED_ORDER_STATUSES.includes(status)) return sendError(res, 400, `Invalid status. Allowed: ${ALLOWED_ORDER_STATUSES.join(', ')}`);
+      if (!canChangeOrderStatus(order.status, status)) {
+        if (order.status === 'cancelled') return sendError(res, 400, 'This order is cancelled. A cancelled order cannot be changed.');
+        if (order.status === 'delivered') return sendError(res, 400, 'This order is delivered. A delivered order cannot be changed.');
+        return sendError(res, 400, `Order cannot move from ${order.status} to ${status}. Next allowed: ${(ORDER_STATUS_FLOW[order.status] || ['none']).join(', ')}`);
+      }
 
       // Restore or consume stock when an order is cancelled / un-cancelled.
       if (status === 'cancelled' && order.status !== 'cancelled') {
