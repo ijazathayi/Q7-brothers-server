@@ -81,6 +81,32 @@ const PUBLIC_SETTING_KEYS = new Set([
   'owner_name', 'owner_title', 'owner_bio', 'owner_image', 'upi_enabled'
 ]);
 
+// Only known settings keys may be written through PUT /api/admin/settings.
+const WRITABLE_SETTING_KEYS = new Set([
+  ...PUBLIC_SETTING_KEYS,
+  'upi_id',
+  'upi_payee_name'
+]);
+
+// Fixed server-side prices for custom printed T-shirts (must match PRINT_RATES in frontend/js/custom-tshirts.js).
+const CUSTOM_PRINT_RATES = new Map([
+  ['small', 299],
+  ['medium', 499],
+  ['large', 799]
+]);
+const ALLOWED_CUSTOM_PRICES = new Set(CUSTOM_PRINT_RATES.values());
+
+function resolveCustomPrintPrice(item) {
+  const rawName = String(item?.product_name || item?.name || '').trim().toLowerCase();
+  const match = rawName.match(/\((small|medium|large)\)\s*$/);
+  if (match && CUSTOM_PRINT_RATES.has(match[1])) {
+    return CUSTOM_PRINT_RATES.get(match[1]);
+  }
+  const rawPrice = toNumber(item?.unit_price ?? item?.price, NaN);
+  if (ALLOWED_CUSTOM_PRICES.has(rawPrice)) return rawPrice;
+  return null;
+}
+
 // UPI helpers. A UPI link carries the payee, the fixed amount and the order number.
 function isValidUpiId(value) {
   return /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z][a-zA-Z0-9]{1,63}$/.test(String(value || '').trim());
@@ -150,9 +176,19 @@ function broadcastEvent(entity, action = 'updated', meta = {}) {
 // Simple in-memory rate limiter (client IP + bucket). Good for one server instance.
 const rateBuckets = new Map();
 
+// Use only the address that the trusted proxy adds. A client can send its own
+// X-Forwarded-For and CF-Connecting-IP values, so never read the first entry.
+// Production traffic passes through Cloudflare, which sets CF-Connecting-IP to the
+// real client IP. If that header is missing, use the last proxy-added X-Forwarded-For value.
 function getClientIp(req) {
-  const forwarded = String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
-  return forwarded || req.socket?.remoteAddress || 'unknown';
+  const cfIp = String(req.headers['cf-connecting-ip'] || '').trim();
+  if (cfIp) return cfIp;
+  const chain = String(req.headers['x-forwarded-for'] || '')
+    .split(',')
+    .map(s => s.trim())
+    .filter(Boolean);
+  if (chain.length > 0) return chain[chain.length - 1];
+  return req.socket?.remoteAddress || 'unknown';
 }
 
 function rateLimit(req, res, bucket, max, windowMs) {
@@ -851,19 +887,24 @@ const server = http.createServer(async (req, res) => {
                 image_url: prod.image_url || ''
               });
             } else {
-              // Custom design item (no stock tracking).
+              // Custom design item (no stock tracking). Never trust a client-supplied price.
               const customName = sanitizeString(item.product_name || 'Custom T-Shirt', 120) || 'Custom T-Shirt';
-              const unitPrice = Math.max(0, toNumber(item.unit_price, 0));
+              const unitPrice = resolveCustomPrintPrice({ product_name: customName, unit_price: item.unit_price });
+              if (unitPrice === null) {
+                const err = new Error('Invalid custom T-shirt print size or price. Please re-add it from the custom editor.');
+                err.expose = true;
+                throw err;
+              }
               verifiedItems.push({
                 product_id: null,
                 product_name: customName,
-                sku: sanitizeString(item.sku || 'CUSTOM', 40) || 'CUSTOM',
+                sku: 'CUSTOM',
                 size: sanitizeString(item.size || 'M', 16),
                 color: sanitizeString(item.color || 'Custom Design', 50),
                 qty,
                 unit_price: unitPrice,
                 line_total: Math.round(unitPrice * qty * 100) / 100,
-                image_url: sanitizeString(item.image_url || '', 500)
+                image_url: sanitizeImageUrl(item.image_url || '')
               });
             }
           }
@@ -1101,17 +1142,35 @@ const server = http.createServer(async (req, res) => {
 
     // ==================== CUSTOMER ACCOUNT: SAVED BAG (SYNC ACROSS DEVICES) ====================
 
-    // Clean one bag item. Prices and stock are filled again from the products table.
+    // Clean one bag item. Regular product prices and stock are filled again from the products table.
+    // Custom T-shirt items (product_id === 0, sku === 'CUSTOM') are preserved with server-checked pricing.
     const sanitizeCartItem = (raw) => {
       if (!raw || typeof raw !== 'object') return null;
       const productId = Number(raw.product_id);
-      if (!Number.isInteger(productId) || productId <= 0) return null;
+      const sku = sanitizeString(raw.sku, 80);
+      const isCustom = productId === 0 && sku.toUpperCase() === 'CUSTOM';
+      if (!isCustom && (!Number.isInteger(productId) || productId <= 0)) return null;
       const size = sanitizeString(raw.size, 40);
       const color = sanitizeString(raw.color, 60);
       const name = sanitizeString(raw.name, 200);
-      const sku = sanitizeString(raw.sku, 80);
       const key = sanitizeString(raw.key, 200) || `${productId}__${size}__${color}`;
       const qty = Math.max(1, Math.min(99, Math.floor(Number(raw.qty) || 1)));
+      if (isCustom) {
+        const verifiedPrice = resolveCustomPrintPrice({ name, price: raw.price });
+        if (verifiedPrice === null) return null;
+        return {
+          key,
+          product_id: 0,
+          sku: 'CUSTOM',
+          name: name || 'Custom T-Shirt',
+          price: verifiedPrice,
+          image_url: sanitizeImageUrl(raw.image_url || ''),
+          size,
+          color: color || 'Custom Design',
+          qty,
+          stock_qty: 99
+        };
+      }
       return {
         key,
         product_id: productId,
@@ -1141,30 +1200,32 @@ const server = http.createServer(async (req, res) => {
       const body = await readJsonBody(req);
       if (!Array.isArray(body.items)) return sendError(res, 400, 'items must be an array');
       let items = body.items.slice(0, 100).map(sanitizeCartItem).filter(Boolean);
-      // Use the current product data, so an old bag never keeps an old price or name.
-      const ids = [...new Set(items.map(i => i.product_id))];
+      // Use the current product data for catalog items, so an old bag never keeps an old price or name.
+      const ids = [...new Set(items.filter(i => i.product_id > 0).map(i => i.product_id))];
+      const pMap = new Map();
       if (ids.length > 0) {
         const { rows: prods } = await query(
           'SELECT id, sku, name, price, image_url, stock_qty FROM products WHERE id = ANY($1::bigint[])',
           [ids]
         );
-        const pMap = new Map(prods.map(p => [Number(p.id), p]));
-        items = items.map(it => {
-          const p = pMap.get(it.product_id);
-          if (!p) return null;
-          const stock = Math.max(0, Number(p.stock_qty) || 0);
-          if (stock <= 0) return null;
-          return {
-            ...it,
-            sku: p.sku || it.sku,
-            name: p.name || it.name,
-            price: Math.max(0, Number(p.price) || 0),
-            image_url: p.image_url || '',
-            stock_qty: stock,
-            qty: Math.min(it.qty, stock)
-          };
-        }).filter(Boolean);
+        for (const p of prods) pMap.set(Number(p.id), p);
       }
+      items = items.map(it => {
+        if (it.product_id === 0 && it.sku === 'CUSTOM') return it;
+        const p = pMap.get(it.product_id);
+        if (!p) return null;
+        const stock = Math.max(0, Number(p.stock_qty) || 0);
+        if (stock <= 0) return null;
+        return {
+          ...it,
+          sku: p.sku || it.sku,
+          name: p.name || it.name,
+          price: Math.max(0, Number(p.price) || 0),
+          image_url: p.image_url || '',
+          stock_qty: stock,
+          qty: Math.min(it.qty, stock)
+        };
+      }).filter(Boolean);
       await query(
         `INSERT INTO customer_carts (user_id, items, updated_at) VALUES ($1, $2::jsonb, NOW())
          ON CONFLICT (user_id) DO UPDATE SET items = EXCLUDED.items, updated_at = NOW()`,
@@ -1836,7 +1897,7 @@ const server = http.createServer(async (req, res) => {
         return sendError(res, 400, 'Payment is pending for this UPI order. Mark it as paid first, then confirm the order.');
       }
 
-      // Restore or consume stock when an order is cancelled / un-cancelled.
+      // Restore stock and coupon usage when an order is cancelled.
       if (status === 'cancelled' && order.status !== 'cancelled') {
         await withTransaction(async (client) => {
           const { rows: items } = await client.query('SELECT product_id, qty FROM order_items WHERE order_id = $1', [id]);
@@ -1849,32 +1910,6 @@ const server = http.createServer(async (req, res) => {
             await client.query('UPDATE coupons SET used_count = GREATEST(0, used_count - 1) WHERE UPPER(code) = UPPER($1)', [order.coupon_code]);
           }
         });
-      } else if (status !== 'cancelled' && order.status === 'cancelled') {
-        // Re-cancel protection: only re-consume if enough stock exists.
-        try {
-          await withTransaction(async (client) => {
-            const { rows: items } = await client.query('SELECT product_id, qty FROM order_items WHERE order_id = $1', [id]);
-            for (const it of items) {
-              if (it.product_id) {
-                const { rows: pRows } = await client.query('SELECT stock_qty FROM products WHERE id = $1 FOR UPDATE', [it.product_id]);
-                const prod = pRows[0];
-                if (!prod || prod.stock_qty < it.qty) {
-                  const err = new Error('Not enough stock to un-cancel this order');
-                  err.expose = true;
-                  throw err;
-                }
-                await client.query('UPDATE products SET stock_qty = stock_qty - $1, updated_at = NOW() WHERE id = $2', [it.qty, it.product_id]);
-              }
-            }
-            if (order.coupon_code) {
-              await client.query('UPDATE coupons SET used_count = used_count + 1 WHERE UPPER(code) = UPPER($1)', [order.coupon_code]);
-            }
-          });
-        } catch (txErr) {
-          if (txErr && txErr.expose) return sendError(res, 400, txErr.message);
-          console.error('[Order] un-cancel failed:', txErr);
-          return sendError(res, 500, 'Unable to update order status');
-        }
       }
 
       const { rows: upd } = await query('UPDATE orders SET status=$1, updated_at=NOW() WHERE id=$2 RETURNING *', [status, id]);
@@ -1997,10 +2032,12 @@ const server = http.createServer(async (req, res) => {
       if (Object.prototype.hasOwnProperty.call(updates, 'upi_payee_name')) {
         updates.upi_payee_name = sanitizeString(updates.upi_payee_name, 80).trim();
       }
+      const savedKeys = [];
       await withTransaction(async (client) => {
         for (const [k, v] of Object.entries(updates)) {
           const cleanKey = sanitizeString(k, 60);
-          if (!cleanKey || !/^[a-z0-9_]+$/i.test(cleanKey)) continue;
+          if (!cleanKey || !WRITABLE_SETTING_KEYS.has(cleanKey)) continue;
+          savedKeys.push(cleanKey);
           await client.query(
             `INSERT INTO storefront_settings (key, value_json, updated_at)
              VALUES ($1, $2::jsonb, NOW())
@@ -2009,7 +2046,7 @@ const server = http.createServer(async (req, res) => {
           );
         }
       });
-      await logAudit(admin.email, 'UPDATE', 'settings', 'storefront', `Updated keys: ${Object.keys(updates).join(', ')}`);
+      await logAudit(admin.email, 'UPDATE', 'settings', 'storefront', `Updated keys: ${savedKeys.join(', ')}`);
       broadcastEvent('storefront', 'settings_updated');
       return sendJson(res, 200, { settings: await getAllSettings(), message: 'Storefront settings saved to Supabase' });
     }
