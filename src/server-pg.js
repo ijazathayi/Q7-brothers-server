@@ -121,7 +121,7 @@ function publicSettings(all) {
 // Short memory cache for public GET data. It keeps page loads fast and
 // lowers the number of database round trips. Any DB change clears the cache.
 const publicCache = new Map();
-const PUBLIC_CACHE_TTL_MS = 60 * 1000;
+const PUBLIC_CACHE_TTL_MS = 5 * 60 * 1000;
 
 function clearPublicCache() {
   publicCache.clear();
@@ -2305,6 +2305,16 @@ const server = http.createServer(async (req, res) => {
 });
 
 const DAILY_PING_MS = 24 * 60 * 60 * 1000;
+const SELF_URL = String(process.env.RENDER_EXTERNAL_URL || '').replace(/\/+$/, '');
+
+// Render free web services sleep after 15 minutes with no traffic.
+// Ping our own public health URL so the next customer does not wait for a cold start.
+if (SELF_URL) {
+  const KEEP_WARM_MS = 10 * 60 * 1000;
+  setInterval(() => {
+    fetch(`${SELF_URL}/api/health`).catch(() => {});
+  }, KEEP_WARM_MS).unref();
+}
 
 async function runDailyKeepAlive() {
   try {
