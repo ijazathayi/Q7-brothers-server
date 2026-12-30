@@ -1099,6 +1099,80 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { orders, reviewable, reviewed_product_ids: reviewedProductIds });
     }
 
+    // ==================== CUSTOMER ACCOUNT: SAVED BAG (SYNC ACROSS DEVICES) ====================
+
+    // Clean one bag item. Prices and stock are filled again from the products table.
+    const sanitizeCartItem = (raw) => {
+      if (!raw || typeof raw !== 'object') return null;
+      const productId = Number(raw.product_id);
+      if (!Number.isInteger(productId) || productId <= 0) return null;
+      const size = sanitizeString(raw.size, 40);
+      const color = sanitizeString(raw.color, 60);
+      const name = sanitizeString(raw.name, 200);
+      const sku = sanitizeString(raw.sku, 80);
+      const key = sanitizeString(raw.key, 200) || `${productId}__${size}__${color}`;
+      const qty = Math.max(1, Math.min(99, Math.floor(Number(raw.qty) || 1)));
+      return {
+        key,
+        product_id: productId,
+        sku,
+        name,
+        price: Math.max(0, Number(raw.price) || 0),
+        image_url: sanitizeString(raw.image_url, 500),
+        size,
+        color,
+        qty,
+        stock_qty: Math.max(0, Math.floor(Number(raw.stock_qty) || 0))
+      };
+    };
+
+    if (method === 'GET' && pathname === '/api/account/cart') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const { rows } = await query('SELECT items, updated_at FROM customer_carts WHERE user_id = $1', [user.id]);
+      const items = Array.isArray(rows[0]?.items) ? rows[0].items : [];
+      return sendJson(res, 200, { items, updated_at: rows[0]?.updated_at || null });
+    }
+
+    if (method === 'PUT' && pathname === '/api/account/cart') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!rateLimit(req, res, 'account-cart', 120, 5 * 60 * 1000)) return;
+      const body = await readJsonBody(req);
+      if (!Array.isArray(body.items)) return sendError(res, 400, 'items must be an array');
+      let items = body.items.slice(0, 100).map(sanitizeCartItem).filter(Boolean);
+      // Use the current product data, so an old bag never keeps an old price or name.
+      const ids = [...new Set(items.map(i => i.product_id))];
+      if (ids.length > 0) {
+        const { rows: prods } = await query(
+          'SELECT id, sku, name, price, image_url, stock_qty FROM products WHERE id = ANY($1::bigint[])',
+          [ids]
+        );
+        const pMap = new Map(prods.map(p => [Number(p.id), p]));
+        items = items.map(it => {
+          const p = pMap.get(it.product_id);
+          if (!p) return null;
+          const stock = Math.max(0, Number(p.stock_qty) || 0);
+          if (stock <= 0) return null;
+          return {
+            ...it,
+            sku: p.sku || it.sku,
+            name: p.name || it.name,
+            price: Math.max(0, Number(p.price) || 0),
+            image_url: p.image_url || '',
+            stock_qty: stock,
+            qty: Math.min(it.qty, stock)
+          };
+        }).filter(Boolean);
+      }
+      await query(
+        `INSERT INTO customer_carts (user_id, items, updated_at) VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (user_id) DO UPDATE SET items = EXCLUDED.items, updated_at = NOW()`,
+        [user.id, JSON.stringify(items)]
+      );
+      return sendJson(res, 200, { items });
+    }
+
     if (method === 'PUT' && pathname === '/api/account/profile') {
       const user = await requireAuth(req, res);
       if (!user) return;

@@ -57,9 +57,21 @@ async function ensureOrderPaymentSchema() {
   await query("UPDATE orders SET payment_status = 'pending' WHERE UPPER(payment_method) = 'UPI' AND payment_status = 'cod'");
 }
 
+async function ensureCartSchema() {
+  // One saved bag per customer account. It follows the account on every device.
+  await query(`
+    CREATE TABLE IF NOT EXISTS customer_carts (
+      user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      items JSONB NOT NULL DEFAULT '[]'::jsonb,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+}
+
 export async function initPgDatabase() {
   await ensureAuthSchema();
   await ensureOrderPaymentSchema();
+  await ensureCartSchema();
   // One review per customer per product: link a review to the account that wrote it.
   await query('ALTER TABLE reviews ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id) ON DELETE SET NULL');
   await query(`
