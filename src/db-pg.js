@@ -57,8 +57,8 @@ async function ensureOrderPaymentSchema() {
   await query("UPDATE orders SET payment_status = 'pending' WHERE UPPER(payment_method) = 'UPI' AND payment_status = 'cod'");
 }
 
-async function ensureCartSchema() {
-  // One saved bag per customer account. It follows the account on every device.
+async function ensureAccountDataSchema() {
+  // One saved bag and one saved wishlist per customer account. They follow the account on every device.
   await query(`
     CREATE TABLE IF NOT EXISTS customer_carts (
       user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
@@ -66,12 +66,33 @@ async function ensureCartSchema() {
       updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
     )
   `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS customer_wishlists (
+      user_id BIGINT PRIMARY KEY REFERENCES users(id) ON DELETE CASCADE,
+      product_ids JSONB NOT NULL DEFAULT '[]'::jsonb,
+      updated_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await query(`
+    CREATE TABLE IF NOT EXISTS customer_addresses (
+      id BIGSERIAL PRIMARY KEY,
+      user_id BIGINT NOT NULL REFERENCES users(id) ON DELETE CASCADE,
+      label TEXT NOT NULL DEFAULT '',
+      address TEXT NOT NULL DEFAULT '',
+      city TEXT NOT NULL DEFAULT '',
+      state TEXT NOT NULL DEFAULT '',
+      postal TEXT NOT NULL DEFAULT '',
+      is_default BOOLEAN NOT NULL DEFAULT FALSE,
+      created_at TIMESTAMPTZ NOT NULL DEFAULT NOW()
+    )
+  `);
+  await query('CREATE INDEX IF NOT EXISTS idx_customer_addresses_user ON customer_addresses (user_id)');
 }
 
 export async function initPgDatabase() {
   await ensureAuthSchema();
   await ensureOrderPaymentSchema();
-  await ensureCartSchema();
+  await ensureAccountDataSchema();
   // One review per customer per product: link a review to the account that wrote it.
   await query('ALTER TABLE reviews ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id) ON DELETE SET NULL');
   await query(`

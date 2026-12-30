@@ -1173,6 +1173,105 @@ const server = http.createServer(async (req, res) => {
       return sendJson(res, 200, { items });
     }
 
+    // ==================== CUSTOMER ACCOUNT: SAVED WISHLIST ====================
+
+    if (method === 'GET' && pathname === '/api/account/wishlist') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const { rows } = await query('SELECT product_ids, updated_at FROM customer_wishlists WHERE user_id = $1', [user.id]);
+      const productIds = Array.isArray(rows[0]?.product_ids) ? rows[0].product_ids : [];
+      return sendJson(res, 200, { product_ids: productIds, updated_at: rows[0]?.updated_at || null });
+    }
+
+    if (method === 'PUT' && pathname === '/api/account/wishlist') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!rateLimit(req, res, 'account-wishlist', 120, 5 * 60 * 1000)) return;
+      const body = await readJsonBody(req);
+      if (!Array.isArray(body.product_ids)) return sendError(res, 400, 'product_ids must be an array');
+      const rawIds = body.product_ids.map(Number).filter(n => Number.isInteger(n) && n > 0);
+      let ids = [...new Set(rawIds)].slice(0, 200);
+      // Keep only products that still exist.
+      if (ids.length > 0) {
+        const { rows: prods } = await query('SELECT id FROM products WHERE id = ANY($1::bigint[])', [ids]);
+        const ok = new Set(prods.map(p => Number(p.id)));
+        ids = ids.filter(id => ok.has(id));
+      }
+      await query(
+        `INSERT INTO customer_wishlists (user_id, product_ids, updated_at) VALUES ($1, $2::jsonb, NOW())
+         ON CONFLICT (user_id) DO UPDATE SET product_ids = EXCLUDED.product_ids, updated_at = NOW()`,
+        [user.id, JSON.stringify(ids)]
+      );
+      return sendJson(res, 200, { product_ids: ids });
+    }
+
+    // ==================== CUSTOMER ACCOUNT: SAVED ADDRESSES ====================
+
+    const addressRow = (r) => ({
+      id: Number(r.id),
+      label: r.label || '',
+      address: r.address || '',
+      city: r.city || '',
+      state: r.state || '',
+      postal: r.postal || '',
+      is_default: Boolean(r.is_default)
+    });
+    const listAddresses = async (userId) => {
+      const { rows } = await query(
+        'SELECT id, label, address, city, state, postal, is_default FROM customer_addresses WHERE user_id = $1 ORDER BY is_default DESC, id ASC',
+        [userId]
+      );
+      return rows.map(addressRow);
+    };
+
+    if (method === 'GET' && pathname === '/api/account/addresses') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      return sendJson(res, 200, { addresses: await listAddresses(user.id) });
+    }
+
+    if (method === 'POST' && pathname === '/api/account/addresses') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const body = await readJsonBody(req);
+      const label = sanitizeString(body.label, 40) || 'Home';
+      const address = sanitizeString(body.address, 300);
+      const city = sanitizeString(body.city, 80);
+      const state = sanitizeString(body.state, 80);
+      const postal = sanitizeString(body.postal, 20);
+      if (!address || !city || !state || !postal) {
+        return sendError(res, 400, 'Please fill address, city, state, and PIN code');
+      }
+      const { rows: countRows } = await query('SELECT COUNT(*)::int AS n FROM customer_addresses WHERE user_id = $1', [user.id]);
+      const count = Number(countRows[0]?.n || 0);
+      if (count >= 20) return sendError(res, 400, 'You can save up to 20 addresses');
+      const { rows } = await query(
+        `INSERT INTO customer_addresses (user_id, label, address, city, state, postal, is_default)
+         VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING id, label, address, city, state, postal, is_default`,
+        [user.id, label, address, city, state, postal, count === 0]
+      );
+      return sendJson(res, 201, { address: addressRow(rows[0]), addresses: await listAddresses(user.id) });
+    }
+
+    if (method === 'DELETE' && /^\/api\/account\/addresses\/\d+$/.test(pathname)) {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      const id = Number(pathname.split('/').pop());
+      const { rows } = await query(
+        'DELETE FROM customer_addresses WHERE id = $1 AND user_id = $2 RETURNING id, is_default',
+        [id, user.id]
+      );
+      if (rows.length === 0) return sendError(res, 404, 'Address not found');
+      if (rows[0].is_default) {
+        await query(
+          `UPDATE customer_addresses SET is_default = TRUE
+           WHERE id = (SELECT id FROM customer_addresses WHERE user_id = $1 ORDER BY id ASC LIMIT 1)`,
+          [user.id]
+        );
+      }
+      return sendJson(res, 200, { addresses: await listAddresses(user.id) });
+    }
+
     if (method === 'PUT' && pathname === '/api/account/profile') {
       const user = await requireAuth(req, res);
       if (!user) return;
