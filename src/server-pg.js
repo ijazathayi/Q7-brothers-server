@@ -5,6 +5,7 @@ import path from 'node:path';
 import crypto from 'node:crypto';
 import zlib from 'node:zlib';
 import { fileURLToPath } from 'node:url';
+import QRCode from 'qrcode';
 import { query, withTransaction, initPgDatabase, getAllSettings, serializeProduct, logAudit } from './db-pg.js';
 import { generateOrderNumber, parseAuthToken } from './auth.js';
 import {
@@ -77,8 +78,33 @@ const PUBLIC_SETTING_KEYS = new Set([
   'contact_email', 'contact_phone', 'contact_address',
   'instagram_handle', 'instagram_url',
   'about_heading', 'about_text', 'footer_text', 'maintenance_mode', 'usp_items',
-  'owner_name', 'owner_title', 'owner_bio', 'owner_image'
+  'owner_name', 'owner_title', 'owner_bio', 'owner_image', 'upi_enabled'
 ]);
+
+// UPI helpers. A UPI link carries the payee, the fixed amount and the order number.
+function isValidUpiId(value) {
+  return /^[a-zA-Z0-9._-]{2,256}@[a-zA-Z][a-zA-Z0-9]{1,63}$/.test(String(value || '').trim());
+}
+
+function buildUpiLink(upiId, payeeName, amount, orderNumber) {
+  const amt = Math.max(0, Number(amount) || 0).toFixed(2);
+  return `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(payeeName || 'Q7 Brothers')}&am=${amt}&cu=INR&tn=${encodeURIComponent(orderNumber)}&tr=${encodeURIComponent(orderNumber)}`;
+}
+
+async function attachUpiPayment(order, settings) {
+  try {
+    if (!order) return order;
+    if (String(order.payment_method || '').toUpperCase() !== 'UPI') return order;
+    if (String(order.payment_status) === 'paid') return order;
+    if (order.status === 'cancelled') return order;
+    const upiId = String(settings?.upi_id || '').trim();
+    if (!isValidUpiId(upiId)) return order;
+    const link = buildUpiLink(upiId, settings?.upi_payee_name || settings?.brand_name || 'Q7 Brothers', order.total, order.order_number);
+    order.upi_link = link;
+    order.upi_qr = await QRCode.toDataURL(link, { width: 280, margin: 1, errorCorrectionLevel: 'M', color: { dark: '#0b0b0f', light: '#ffffff' } });
+  } catch { /* A QR/link failure never blocks the order. */ }
+  return order;
+}
 
 function publicSettings(all) {
   const out = {};
@@ -768,7 +794,7 @@ const server = http.createServer(async (req, res) => {
       const city = sanitizeString(body.city, 80);
       const state = sanitizeString(body.state, 80);
       const postalCode = sanitizeString(body.postal_code, 20);
-      const paymentMethod = sanitizeString(body.payment_method || 'COD', 30);
+      const paymentMethod = sanitizeString(body.payment_method || 'COD', 30).toUpperCase();
       const couponCode = sanitizeString(body.coupon_code || '', 40);
       const notes = sanitizeString(body.notes || '', 400);
       const rawItems = Array.isArray(body.items) ? body.items : [];
@@ -777,8 +803,17 @@ const server = http.createServer(async (req, res) => {
         return sendError(res, 400, 'Please complete all required shipping details');
       }
       if (rawItems.length === 0) return sendError(res, 400, 'Your cart is empty');
+      if (!['COD', 'UPI'].includes(paymentMethod)) {
+        return sendError(res, 400, 'Please choose Cash on Delivery or UPI.');
+      }
 
       const settings = await getAllSettings();
+      if (paymentMethod === 'UPI') {
+        if (settings.upi_enabled !== true || !isValidUpiId(String(settings.upi_id || '').trim())) {
+          return sendError(res, 400, 'UPI payment is not available right now. Please choose Cash on Delivery.');
+        }
+      }
+      const paymentStatus = paymentMethod === 'UPI' ? 'pending' : 'cod';
       let createdOrder = null;
 
       try {
@@ -835,13 +870,13 @@ const server = http.createServer(async (req, res) => {
           const { rows: oRows } = await client.query(
             `INSERT INTO orders (
               order_number, customer_id, customer_name, email, phone,
-              address, city, state, postal_code, payment_method,
+              address, city, state, postal_code, payment_method, payment_status,
               subtotal, discount, shipping, tax, total, coupon_code, status, notes
-            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,'pending',$17)
+            ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,'pending',$18)
             RETURNING *`,
             [
               orderNumber, user.id, customerName, email, phone,
-              address, city, state, postalCode, paymentMethod,
+              address, city, state, postalCode, paymentMethod, paymentStatus,
               totals.subtotal, totals.discount, totals.shipping, totals.tax, totals.total,
               totals.appliedCoupon ? totals.appliedCoupon.code : '', notes
             ]
@@ -871,7 +906,7 @@ const server = http.createServer(async (req, res) => {
         return sendError(res, 500, 'Unable to place order. Please try again.');
       }
 
-      const fullOrder = await getOrderWithItems(createdOrder);
+      const fullOrder = await attachUpiPayment(await getOrderWithItems(createdOrder), settings);
       // Send the order confirmation email (proof of purchase). A mail failure never blocks the order.
       const emailSent = await sendOrderConfirmationEmail(fullOrder, settings);
       broadcastEvent('orders', 'created', { orderNumber: fullOrder.order_number });
@@ -886,7 +921,38 @@ const server = http.createServer(async (req, res) => {
       if (!orderNumber || !email) return sendError(res, 400, 'Order number and email are required');
       const { rows } = await query('SELECT * FROM orders WHERE UPPER(order_number) = $1 AND LOWER(email) = $2', [orderNumber, email]);
       if (rows.length === 0) return sendError(res, 404, 'No order found matching those details');
-      return sendJson(res, 200, { order: await getOrderWithItems(rows[0]) });
+      const settings = await getAllSettings();
+      return sendJson(res, 200, { order: await attachUpiPayment(await getOrderWithItems(rows[0]), settings) });
+    }
+
+    // Customer submits the UPI UTR / reference number after paying.
+    if (method === 'POST' && pathname === '/api/orders/utr') {
+      const user = await requireAuth(req, res);
+      if (!user) return;
+      if (!rateLimit(req, res, 'utr', 20, 10 * 60 * 1000)) return;
+      const body = await readJsonBody(req);
+      const orderNumber = sanitizeString(body.order_number, 40).toUpperCase();
+      const utr = sanitizeString(body.utr, 40).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
+      if (!orderNumber) return sendError(res, 400, 'Order number is required');
+      if (utr && !/^[A-Z0-9]{6,30}$/.test(utr)) return sendError(res, 400, 'Enter a valid UTR / reference number.');
+      const { rows } = await query(
+        'SELECT * FROM orders WHERE UPPER(order_number) = $1 AND (customer_id = $2 OR LOWER(email) = LOWER($3))',
+        [orderNumber, user.id, user.email]
+      );
+      const order = rows[0];
+      if (!order) return sendError(res, 404, 'Order not found');
+      if (String(order.payment_method || '').toUpperCase() !== 'UPI') return sendError(res, 400, 'This is not a UPI order.');
+      if (String(order.payment_status) === 'paid') return sendError(res, 400, 'This order is already marked as paid.');
+      if (order.status === 'cancelled') return sendError(res, 400, 'This order is cancelled.');
+      const { rows: upd } = await query(
+        "UPDATE orders SET upi_utr = $1, payment_status = CASE WHEN payment_status = 'paid' THEN 'paid' ELSE 'submitted' END, updated_at = NOW() WHERE id = $2 RETURNING *",
+        [utr, order.id]
+      );
+      await logAudit(user.email, 'SUBMIT_UTR', 'order', order.order_number, `UTR: ${utr || '(empty)'}`);
+      broadcastEvent('orders', 'payment_updated', { orderId: Number(order.id), orderNumber: order.order_number, payment_status: 'submitted' });
+      const settings = await getAllSettings();
+      const fullOrder = await attachUpiPayment(await getOrderWithItems(upd[0]), settings);
+      return sendJson(res, 200, { order: fullOrder, message: 'Thank you. We will confirm your payment after we check the bank statement.' });
     }
 
     // ==================== AUTH ENDPOINTS ====================
@@ -1006,7 +1072,8 @@ const server = http.createServer(async (req, res) => {
         'SELECT * FROM orders WHERE customer_id = $1 OR LOWER(email) = LOWER($2) ORDER BY created_at DESC, id DESC',
         [user.id, user.email]
       );
-      const orders = await Promise.all(rows.map(getOrderWithItems));
+      const accountSettings = await getAllSettings();
+      const orders = await Promise.all(rows.map(async (row) => attachUpiPayment(await getOrderWithItems(row), accountSettings)));
       // Items from delivered orders that this customer can review now.
       const seen = new Set();
       const candidates = [];
@@ -1587,6 +1654,10 @@ const server = http.createServer(async (req, res) => {
         if (order.status === 'delivered') return sendError(res, 400, 'This order is delivered. A delivered order cannot be changed.');
         return sendError(res, 400, `Order cannot move from ${order.status} to ${status}. Next allowed: ${(ORDER_STATUS_FLOW[order.status] || ['none']).join(', ')}`);
       }
+      // A UPI order must be marked as paid before it can be confirmed.
+      if (status === 'confirmed' && String(order.payment_method || '').toUpperCase() === 'UPI' && String(order.payment_status) !== 'paid') {
+        return sendError(res, 400, 'Payment is pending for this UPI order. Mark it as paid first, then confirm the order.');
+      }
 
       // Restore or consume stock when an order is cancelled / un-cancelled.
       if (status === 'cancelled' && order.status !== 'cancelled') {
@@ -1633,6 +1704,41 @@ const server = http.createServer(async (req, res) => {
       await logAudit(admin.email, 'UPDATE_STATUS', 'order', order.order_number, `${order.status} → ${status}`);
       broadcastEvent('orders', 'status_updated', { orderId: id, orderNumber: order.order_number, status });
       broadcastEvent('products', 'stock_updated');
+      return sendJson(res, 200, { order: await getOrderWithItems(upd[0]) });
+    }
+
+    // Admin: mark a UPI order as paid (or move it back if needed).
+    const adminOrderPaymentMatch = pathname.match(/^\/api\/admin\/orders\/(\d+)\/payment$/);
+    if (method === 'PATCH' && adminOrderPaymentMatch) {
+      const admin = await requireAdmin(req, res);
+      if (!admin) return;
+      const id = Number(adminOrderPaymentMatch[1]);
+      const { rows: oRows } = await query('SELECT * FROM orders WHERE id = $1', [id]);
+      const order = oRows[0];
+      if (!order) return sendError(res, 404, 'Order not found');
+      if (String(order.payment_method || '').toUpperCase() !== 'UPI') {
+        return sendError(res, 400, 'Only UPI orders can be marked as paid here.');
+      }
+      if (order.status === 'cancelled') return sendError(res, 400, 'This order is cancelled.');
+      const body = await readJsonBody(req);
+      const next = sanitizeString(body.payment_status, 20).toLowerCase();
+      if (!['paid', 'submitted', 'pending'].includes(next)) {
+        return sendError(res, 400, 'Invalid payment status. Allowed: paid, submitted, pending');
+      }
+      if (String(order.payment_status) === next) {
+        return sendJson(res, 200, { order: await getOrderWithItems(order) });
+      }
+      const { rows: upd } = await query(
+        `UPDATE orders
+         SET payment_status = $1,
+             paid_at = CASE WHEN $1 = 'paid' THEN NOW() ELSE NULL END,
+             paid_by = CASE WHEN $1 = 'paid' THEN $2 ELSE '' END,
+             updated_at = NOW()
+         WHERE id = $3 RETURNING *`,
+        [next, admin.email || '', id]
+      );
+      await logAudit(admin.email, next === 'paid' ? 'MARK_PAID' : 'PAYMENT_REOPEN', 'order', order.order_number, `${order.payment_status} → ${next}${order.upi_utr ? ` (UTR ${order.upi_utr})` : ''}`);
+      broadcastEvent('orders', 'payment_updated', { orderId: id, orderNumber: order.order_number, payment_status: next });
       return sendJson(res, 200, { order: await getOrderWithItems(upd[0]) });
     }
 
@@ -1704,6 +1810,16 @@ const server = http.createServer(async (req, res) => {
       if (!admin) return;
       const body = await readJsonBody(req);
       const updates = body.settings && typeof body.settings === 'object' ? body.settings : body;
+      if (Object.prototype.hasOwnProperty.call(updates, 'upi_id')) {
+        const cleanUpi = sanitizeString(updates.upi_id, 120).trim();
+        if (cleanUpi && !isValidUpiId(cleanUpi)) {
+          return sendError(res, 400, 'Enter a valid UPI ID, for example q7brothers@bank');
+        }
+        updates.upi_id = cleanUpi;
+      }
+      if (Object.prototype.hasOwnProperty.call(updates, 'upi_payee_name')) {
+        updates.upi_payee_name = sanitizeString(updates.upi_payee_name, 80).trim();
+      }
       await withTransaction(async (client) => {
         for (const [k, v] of Object.entries(updates)) {
           const cleanKey = sanitizeString(k, 60);

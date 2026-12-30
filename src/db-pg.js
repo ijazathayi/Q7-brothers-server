@@ -47,8 +47,19 @@ async function ensureAuthSchema() {
   await query("ALTER TABLE users ADD CONSTRAINT users_role_check CHECK (role IN ('customer', 'admin', 'developer', 'admin,developer'))");
 }
 
+async function ensureOrderPaymentSchema() {
+  // UPI payment tracking. Delivery status stays in `status`; payment state lives in `payment_status`.
+  await query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS payment_status TEXT NOT NULL DEFAULT 'cod'");
+  await query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS upi_utr TEXT NOT NULL DEFAULT ''");
+  await query('ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid_at TIMESTAMPTZ');
+  await query("ALTER TABLE orders ADD COLUMN IF NOT EXISTS paid_by TEXT NOT NULL DEFAULT ''");
+  // Orders placed with UPI before this feature were never confirmed as paid.
+  await query("UPDATE orders SET payment_status = 'pending' WHERE UPPER(payment_method) = 'UPI' AND payment_status = 'cod'");
+}
+
 export async function initPgDatabase() {
   await ensureAuthSchema();
+  await ensureOrderPaymentSchema();
   // One review per customer per product: link a review to the account that wrote it.
   await query('ALTER TABLE reviews ADD COLUMN IF NOT EXISTS user_id BIGINT REFERENCES users(id) ON DELETE SET NULL');
   await query(`
