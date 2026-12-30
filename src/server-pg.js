@@ -88,7 +88,10 @@ function isValidUpiId(value) {
 
 function buildUpiLink(upiId, payeeName, amount, orderNumber) {
   const amt = Math.max(0, Number(amount) || 0).toFixed(2);
-  return `upi://pay?pa=${encodeURIComponent(upiId)}&pn=${encodeURIComponent(payeeName || 'Q7 Brothers')}&am=${amt}&cu=INR&tn=${encodeURIComponent(orderNumber)}&tr=${encodeURIComponent(orderNumber)}`;
+  // Keep the '@' in the UPI ID as it is. Some UPI apps reject an encoded '%40'.
+  // Use only letters and digits in the transaction reference.
+  const ref = String(orderNumber || '').replace(/[^A-Za-z0-9]/g, '') || 'Q7ORDER';
+  return `upi://pay?pa=${upiId}&pn=${encodeURIComponent(payeeName || 'Q7 Brothers')}&am=${amt}&cu=INR&tn=${encodeURIComponent(orderNumber || ref)}&tr=${ref}`;
 }
 
 async function attachUpiPayment(order, settings) {
@@ -100,6 +103,7 @@ async function attachUpiPayment(order, settings) {
     const upiId = String(settings?.upi_id || '').trim();
     if (!isValidUpiId(upiId)) return order;
     const link = buildUpiLink(upiId, settings?.upi_payee_name || settings?.brand_name || 'Q7 Brothers', order.total, order.order_number);
+    order.upi_id = upiId;
     order.upi_link = link;
     order.upi_qr = await QRCode.toDataURL(link, { width: 280, margin: 1, errorCorrectionLevel: 'M', color: { dark: '#0b0b0f', light: '#ffffff' } });
   } catch { /* A QR/link failure never blocks the order. */ }
