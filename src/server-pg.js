@@ -39,6 +39,12 @@ import {
   canChangeOrderStatus,
   safeJsonParse
 } from './validators.js';
+import {
+  normalizeCoupon,
+  couponProblem,
+  computeDiscount,
+  buildCouponFields
+} from './coupons.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const UPLOADS_DIR = path.resolve(__dirname, '..', 'uploads');
@@ -489,22 +495,17 @@ async function computeOrderTotals(client, items, couponCode, settings) {
 
   if (couponCode) {
     const { rows } = await client.query('SELECT * FROM coupons WHERE UPPER(code) = UPPER($1) FOR UPDATE', [couponCode.trim()]);
-    const c = rows[0];
-    if (c && c.active) {
-      const notExpired = !c.expires_at || new Date(c.expires_at).getTime() + 86400000 >= Date.now();
-      const underLimit = c.max_uses === null || c.max_uses === undefined || c.used_count < c.max_uses;
-      const meetsMin = subtotal >= Number(c.min_order || 0);
-      if (notExpired && underLimit && meetsMin) {
-        discount = c.type === 'percent'
-          ? Math.round((subtotal * Number(c.value)) / 100 * 100) / 100
-          : Math.min(subtotal, Number(c.value));
-        appliedCoupon = c;
-      }
+    const c = normalizeCoupon(rows[0]);
+    if (c && !couponProblem(c, subtotal)) {
+      discount = computeDiscount(c, subtotal);
+      appliedCoupon = c;
     }
   }
 
   const afterDiscount = Math.max(0, subtotal - discount);
-  const shipping = afterDiscount >= freeThreshold || afterDiscount === 0 ? 0 : flatShipping;
+  // Free-shipping coupons remove the shipping fee. Percent and fixed coupons work as before.
+  const freeByCoupon = appliedCoupon && appliedCoupon.type === 'shipping';
+  const shipping = freeByCoupon || afterDiscount >= freeThreshold || afterDiscount === 0 ? 0 : flatShipping;
   const tax = taxRate > 0 ? Math.round((afterDiscount * taxRate) / 100 * 100) / 100 : 0;
   const total = Math.round((afterDiscount + shipping + tax) * 100) / 100;
 
@@ -627,7 +628,7 @@ const server = http.createServer(async (req, res) => {
           `),
           query('SELECT * FROM banners WHERE active = TRUE ORDER BY sort_order ASC, id ASC'),
           query(`
-            SELECT code, type, value, min_order, expires_at
+            SELECT code, type, value, min_order, max_discount, tiers, expires_at
             FROM coupons
             WHERE active = TRUE AND (expires_at IS NULL OR expires_at >= CURRENT_DATE)
             ORDER BY value DESC
@@ -637,7 +638,18 @@ const server = http.createServer(async (req, res) => {
           settings: publicSettings(settings),
           categories: catRes.rows.map(c => ({ ...c, id: Number(c.id) })),
           banners: banRes.rows.map(b => ({ ...b, id: Number(b.id) })),
-          promotions: coupRes.rows.map(c => ({ ...c, value: Number(c.value), min_order: Number(c.min_order) }))
+          promotions: coupRes.rows.map(c => {
+            const n = normalizeCoupon(c);
+            return {
+              code: n.code,
+              type: n.type,
+              value: n.value,
+              min_order: n.min_order,
+              max_discount: n.max_discount,
+              tiers: n.tiers,
+              expires_at: n.expires_at
+            };
+          })
         };
       });
       return sendJson(res, 200, payload);
@@ -788,26 +800,25 @@ const server = http.createServer(async (req, res) => {
       if (!code) return sendError(res, 400, 'Coupon code is required');
 
       const { rows } = await query('SELECT * FROM coupons WHERE UPPER(code) = UPPER($1)', [code]);
-      const c = rows[0];
-      if (!c || !c.active) return sendError(res, 404, 'Invalid or inactive coupon code');
-      if (c.expires_at && new Date(c.expires_at).getTime() + 86400000 < Date.now()) {
-        return sendError(res, 400, 'This coupon has expired');
+      const c = normalizeCoupon(rows[0]);
+      const problem = couponProblem(c, subtotal);
+      if (problem) {
+        const status = !c || !c.active ? 404 : 400;
+        return sendError(res, status, problem);
       }
-      if (c.max_uses !== null && c.max_uses !== undefined && c.used_count >= c.max_uses) {
-        return sendError(res, 400, 'This coupon has reached its usage limit');
-      }
-      if (subtotal < Number(c.min_order || 0)) {
-        return sendError(res, 400, `Minimum order amount of ${c.min_order} required for ${c.code}`);
-      }
-
-      const discount = c.type === 'percent'
-        ? Math.round((subtotal * Number(c.value)) / 100 * 100) / 100
-        : Math.min(subtotal, Number(c.value));
 
       return sendJson(res, 200, {
         valid: true,
-        coupon: { code: c.code, type: c.type, value: Number(c.value), min_order: Number(c.min_order) },
-        discount
+        coupon: {
+          code: c.code,
+          type: c.type,
+          value: c.value,
+          min_order: c.min_order,
+          max_discount: c.max_discount,
+          tiers: c.tiers
+        },
+        discount: computeDiscount(c, subtotal),
+        free_shipping: c.type === 'shipping'
       });
     }
 
@@ -1959,7 +1970,7 @@ const server = http.createServer(async (req, res) => {
       const admin = await requireAdmin(req, res);
       if (!admin) return;
       const { rows } = await query('SELECT * FROM coupons ORDER BY id DESC');
-      return sendJson(res, 200, { coupons: rows.map(c => ({ ...c, id: Number(c.id), value: Number(c.value), min_order: Number(c.min_order) })) });
+      return sendJson(res, 200, { coupons: rows.map(c => normalizeCoupon(c)) });
     }
 
     if (method === 'POST' && pathname === '/api/admin/coupons') {
@@ -1967,20 +1978,21 @@ const server = http.createServer(async (req, res) => {
       if (!admin) return;
       const body = await readJsonBody(req);
       const code = sanitizeString(body.code, 40).toUpperCase();
-      const type = body.type === 'fixed' ? 'fixed' : 'percent';
-      const value = Math.max(0, toNumber(body.value, 0));
-      if (!code || value <= 0) return sendError(res, 400, 'Coupon code and positive value are required');
+      if (!code) return sendError(res, 400, 'Coupon code is required');
+      const built = buildCouponFields(body, {});
+      if (built.error) return sendError(res, 400, built.error);
+      const f = built.fields;
       const { rows: dup } = await query('SELECT id FROM coupons WHERE UPPER(code) = $1', [code]);
       if (dup.length > 0) return sendError(res, 409, 'Coupon code already exists');
 
       const { rows } = await query(
-        `INSERT INTO coupons (code, type, value, min_order, max_uses, active, expires_at)
-         VALUES ($1,$2,$3,$4,$5,$6,$7) RETURNING *`,
-        [code, type, value, Math.max(0, toNumber(body.min_order, 0)), body.max_uses ? toPositiveInt(body.max_uses, 100) : null, body.active !== false, sanitizeString(body.expires_at || '', 30) || null]
+        `INSERT INTO coupons (code, type, value, min_order, max_discount, tiers, max_uses, active, expires_at)
+         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9) RETURNING *`,
+        [code, f.type, f.value, f.min_order, f.max_discount, JSON.stringify(f.tiers), f.max_uses, f.active, f.expires_at]
       );
-      await logAudit(admin.email, 'CREATE', 'coupon', code, `${type} ${value}`);
+      await logAudit(admin.email, 'CREATE', 'coupon', code, `${f.type} ${f.value}${f.max_discount ? ` max ${f.max_discount}` : ''}${f.tiers.length ? ` slabs ${f.tiers.length}` : ''}`);
       broadcastEvent('storefront', 'coupon_updated');
-      return sendJson(res, 201, { coupon: rows[0] });
+      return sendJson(res, 201, { coupon: normalizeCoupon(rows[0]) });
     }
 
     const adminCouponMatch = pathname.match(/^\/api\/admin\/coupons\/(\d+)$/);
@@ -1994,13 +2006,17 @@ const server = http.createServer(async (req, res) => {
 
       if (method === 'PATCH' || method === 'PUT') {
         const body = await readJsonBody(req);
+        const built = buildCouponFields(body, normalizeCoupon(existing));
+        if (built.error) return sendError(res, 400, built.error);
+        const f = built.fields;
         const { rows } = await query(
-          'UPDATE coupons SET active=$1, value=$2, min_order=$3, expires_at=$4 WHERE id=$5 RETURNING *',
-          [body.active !== undefined ? Boolean(body.active) : Boolean(existing.active), body.value !== undefined ? Math.max(0, toNumber(body.value, existing.value)) : existing.value, body.min_order !== undefined ? Math.max(0, toNumber(body.min_order, existing.min_order)) : existing.min_order, body.expires_at !== undefined ? (sanitizeString(body.expires_at, 30) || null) : existing.expires_at, id]
+          `UPDATE coupons SET type=$1, value=$2, min_order=$3, max_discount=$4, tiers=$5::jsonb,
+             max_uses=$6, active=$7, expires_at=$8 WHERE id=$9 RETURNING *`,
+          [f.type, f.value, f.min_order, f.max_discount, JSON.stringify(f.tiers), f.max_uses, f.active, f.expires_at, id]
         );
-        await logAudit(admin.email, 'UPDATE', 'coupon', existing.code, `active=${rows[0].active}`);
+        await logAudit(admin.email, 'UPDATE', 'coupon', existing.code, `active=${rows[0].active} ${f.type} ${f.value}${f.max_discount ? ` max ${f.max_discount}` : ''}${f.tiers.length ? ` slabs ${f.tiers.length}` : ''}`);
         broadcastEvent('storefront', 'coupon_updated');
-        return sendJson(res, 200, { coupon: rows[0] });
+        return sendJson(res, 200, { coupon: normalizeCoupon(rows[0]) });
       }
       if (method === 'DELETE') {
         await query('DELETE FROM coupons WHERE id = $1', [id]);
