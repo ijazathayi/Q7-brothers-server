@@ -42,6 +42,8 @@ import {
 import {
   normalizeCoupon,
   couponProblem,
+  couponEligibleSubtotal,
+  couponUserProblem,
   computeDiscount,
   buildCouponFields
 } from './coupons.js';
@@ -479,14 +481,16 @@ function serveUpload(req, res, filename, isHead = false) {
   fs.createReadStream(filePath).pipe(res);
 }
 
-async function computeOrderTotals(client, items, couponCode, settings) {
+async function computeOrderTotals(client, items, couponCode, settings, user = null) {
   const freeThreshold = toNumber(settings.free_shipping_threshold, 1499);
   const flatShipping = toNumber(settings.shipping_fee, 99);
   const taxRate = toNumber(settings.tax_rate, 0);
 
   let subtotal = 0;
+  let itemCount = 0;
   for (const item of items) {
     subtotal += Number(item.unit_price) * Number(item.qty);
+    itemCount += Number(item.qty) || 0;
   }
   subtotal = Math.round(subtotal * 100) / 100;
 
@@ -496,8 +500,17 @@ async function computeOrderTotals(client, items, couponCode, settings) {
   if (couponCode) {
     const { rows } = await client.query('SELECT * FROM coupons WHERE UPPER(code) = UPPER($1) FOR UPDATE', [couponCode.trim()]);
     const c = normalizeCoupon(rows[0]);
-    if (c && !couponProblem(c, subtotal)) {
-      discount = computeDiscount(c, subtotal);
+    if (c) {
+      const eligible = couponEligibleSubtotal(c, items, subtotal);
+      let problem = couponProblem(c, eligible, { itemCount });
+      if (!problem) problem = await couponUserProblem(client, c, user);
+      if (problem) {
+        // Do not place the order at full price when the coupon the customer applied is not valid.
+        const err = new Error(`Coupon ${c.code} cannot be used: ${problem}`);
+        err.expose = true;
+        throw err;
+      }
+      discount = computeDiscount(c, eligible);
       appliedCoupon = c;
     }
   }
@@ -628,10 +641,12 @@ const server = http.createServer(async (req, res) => {
           `),
           query('SELECT * FROM banners WHERE active = TRUE ORDER BY sort_order ASC, id ASC'),
           query(`
-            SELECT code, type, value, min_order, max_discount, tiers, expires_at
+            SELECT code, type, value, min_order, max_discount, tiers, description, expires_at
             FROM coupons
-            WHERE active = TRUE AND (expires_at IS NULL OR expires_at >= CURRENT_DATE)
-            ORDER BY value DESC
+            WHERE active = TRUE AND show_on_storefront = TRUE
+              AND (starts_at IS NULL OR starts_at <= CURRENT_DATE)
+              AND (expires_at IS NULL OR expires_at >= CURRENT_DATE)
+            ORDER BY priority DESC, value DESC
           `)
         ]);
         return {
@@ -647,6 +662,7 @@ const server = http.createServer(async (req, res) => {
               min_order: n.min_order,
               max_discount: n.max_discount,
               tiers: n.tiers,
+              description: n.description,
               expires_at: n.expires_at
             };
           })
@@ -796,12 +812,39 @@ const server = http.createServer(async (req, res) => {
       if (!rateLimit(req, res, 'coupon_check', 40, 60 * 1000)) return;
       const body = await readJsonBody(req);
       const code = sanitizeString(body.code, 40).toUpperCase();
-      const subtotal = toNumber(body.subtotal, 0);
+      const subtotalInput = toNumber(body.subtotal, 0);
       if (!code) return sendError(res, 400, 'Coupon code is required');
+
+      // The cart items let the server check product/category coupons and minimum items.
+      const rawItems = Array.isArray(body.items) ? body.items.slice(0, 100) : null;
+      let itemsForCoupon = null;
+      let itemCount = null;
+      let subtotal = subtotalInput;
+      if (rawItems && rawItems.length > 0) {
+        const productIds = [...new Set(rawItems.map(i => Number(i.product_id)).filter(n => Number.isInteger(n) && n > 0))];
+        const categoryOf = new Map();
+        if (productIds.length > 0) {
+          const { rows: pRows } = await query('SELECT id, category_id FROM products WHERE id = ANY($1::bigint[])', [productIds]);
+          for (const r of pRows) categoryOf.set(Number(r.id), r.category_id ? Number(r.category_id) : null);
+        }
+        itemsForCoupon = rawItems.map(i => {
+          const pid = Number(i.product_id) || 0;
+          return {
+            product_id: pid,
+            category_id: pid > 0 ? (categoryOf.has(pid) ? categoryOf.get(pid) : null) : null,
+            qty: Math.max(1, toPositiveInt(i.qty, 1)),
+            unit_price: Math.max(0, toNumber(i.unit_price, 0))
+          };
+        });
+        itemCount = itemsForCoupon.reduce((sum, i) => sum + i.qty, 0);
+        subtotal = Math.round(itemsForCoupon.reduce((sum, i) => sum + i.unit_price * i.qty, 0) * 100) / 100;
+      }
 
       const { rows } = await query('SELECT * FROM coupons WHERE UPPER(code) = UPPER($1)', [code]);
       const c = normalizeCoupon(rows[0]);
-      const problem = couponProblem(c, subtotal);
+      const eligible = c ? couponEligibleSubtotal(c, itemsForCoupon, subtotal) : 0;
+      let problem = couponProblem(c, eligible, { itemCount });
+      if (!problem) problem = await couponUserProblem({ query }, c, user);
       if (problem) {
         const status = !c || !c.active ? 404 : 400;
         return sendError(res, status, problem);
@@ -811,13 +854,20 @@ const server = http.createServer(async (req, res) => {
         valid: true,
         coupon: {
           code: c.code,
+          description: c.description,
           type: c.type,
           value: c.value,
           min_order: c.min_order,
           max_discount: c.max_discount,
-          tiers: c.tiers
+          tiers: c.tiers,
+          min_items: c.min_items,
+          applies_to: c.applies_to,
+          category_ids: c.category_ids,
+          product_ids: c.product_ids,
+          starts_at: c.starts_at,
+          expires_at: c.expires_at
         },
-        discount: computeDiscount(c, subtotal),
+        discount: computeDiscount(c, eligible),
         free_shipping: c.type === 'shipping'
       });
     }
@@ -888,6 +938,7 @@ const server = http.createServer(async (req, res) => {
               }
               verifiedItems.push({
                 product_id: Number(prod.id),
+                category_id: prod.category_id ? Number(prod.category_id) : null,
                 product_name: prod.name,
                 sku: prod.sku,
                 size: sanitizeString(item.size || 'M', 16),
@@ -908,6 +959,7 @@ const server = http.createServer(async (req, res) => {
               }
               verifiedItems.push({
                 product_id: null,
+                category_id: null,
                 product_name: customName,
                 sku: 'CUSTOM',
                 size: sanitizeString(item.size || 'M', 16),
@@ -920,7 +972,7 @@ const server = http.createServer(async (req, res) => {
             }
           }
 
-          const totals = await computeOrderTotals(client, verifiedItems, couponCode, settings);
+          const totals = await computeOrderTotals(client, verifiedItems, couponCode, settings, user);
           const orderNumber = generateOrderNumber();
 
           const { rows: oRows } = await client.query(
@@ -1986,9 +2038,16 @@ const server = http.createServer(async (req, res) => {
       if (dup.length > 0) return sendError(res, 409, 'Coupon code already exists');
 
       const { rows } = await query(
-        `INSERT INTO coupons (code, type, value, min_order, max_discount, tiers, max_uses, active, expires_at)
-         VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9) RETURNING *`,
-        [code, f.type, f.value, f.min_order, f.max_discount, JSON.stringify(f.tiers), f.max_uses, f.active, f.expires_at]
+        `INSERT INTO coupons (
+          code, type, value, min_order, max_discount, tiers, max_uses, active, expires_at,
+          title, description, notes, starts_at, per_customer_limit, first_order_only, min_items,
+          applies_to, category_ids, product_ids, show_on_storefront, priority
+        ) VALUES ($1,$2,$3,$4,$5,$6::jsonb,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18::jsonb,$19::jsonb,$20,$21) RETURNING *`,
+        [
+          code, f.type, f.value, f.min_order, f.max_discount, JSON.stringify(f.tiers), f.max_uses, f.active, f.expires_at,
+          f.title, f.description, f.notes, f.starts_at, f.per_customer_limit, f.first_order_only, f.min_items,
+          f.applies_to, JSON.stringify(f.category_ids), JSON.stringify(f.product_ids), f.show_on_storefront, f.priority
+        ]
       );
       await logAudit(admin.email, 'CREATE', 'coupon', code, `${f.type} ${f.value}${f.max_discount ? ` max ${f.max_discount}` : ''}${f.tiers.length ? ` slabs ${f.tiers.length}` : ''}`);
       broadcastEvent('storefront', 'coupon_updated');
@@ -2011,8 +2070,17 @@ const server = http.createServer(async (req, res) => {
         const f = built.fields;
         const { rows } = await query(
           `UPDATE coupons SET type=$1, value=$2, min_order=$3, max_discount=$4, tiers=$5::jsonb,
-             max_uses=$6, active=$7, expires_at=$8 WHERE id=$9 RETURNING *`,
-          [f.type, f.value, f.min_order, f.max_discount, JSON.stringify(f.tiers), f.max_uses, f.active, f.expires_at, id]
+             max_uses=$6, active=$7, expires_at=$8,
+             title=$10, description=$11, notes=$12, starts_at=$13, per_customer_limit=$14,
+             first_order_only=$15, min_items=$16, applies_to=$17, category_ids=$18::jsonb,
+             product_ids=$19::jsonb, show_on_storefront=$20, priority=$21
+           WHERE id=$9 RETURNING *`,
+          [
+            f.type, f.value, f.min_order, f.max_discount, JSON.stringify(f.tiers), f.max_uses, f.active, f.expires_at,
+            id,
+            f.title, f.description, f.notes, f.starts_at, f.per_customer_limit, f.first_order_only, f.min_items,
+            f.applies_to, JSON.stringify(f.category_ids), JSON.stringify(f.product_ids), f.show_on_storefront, f.priority
+          ]
         );
         await logAudit(admin.email, 'UPDATE', 'coupon', existing.code, `active=${rows[0].active} ${f.type} ${f.value}${f.max_discount ? ` max ${f.max_discount}` : ''}${f.tiers.length ? ` slabs ${f.tiers.length}` : ''}`);
         broadcastEvent('storefront', 'coupon_updated');
