@@ -1042,7 +1042,8 @@ const server = http.createServer(async (req, res) => {
       const orderNumber = sanitizeString(body.order_number, 40).toUpperCase();
       const utr = sanitizeString(body.utr, 40).replace(/[^A-Za-z0-9]/g, '').toUpperCase();
       if (!orderNumber) return sendError(res, 400, 'Order number is required');
-      if (utr && !/^[A-Z0-9]{6,30}$/.test(utr)) return sendError(res, 400, 'Enter a valid UTR / reference number.');
+      if (!utr) return sendError(res, 400, 'Enter the UTR / reference number from your payment app.');
+      if (!/^[A-Z0-9]{6,30}$/.test(utr)) return sendError(res, 400, 'Enter a valid UTR / reference number.');
       const { rows } = await query(
         'SELECT * FROM orders WHERE UPPER(order_number) = $1 AND (customer_id = $2 OR LOWER(email) = LOWER($3))',
         [orderNumber, user.id, user.email]
